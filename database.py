@@ -34,14 +34,25 @@ if load_dotenv is not None:
 _INITIALIZED_TARGETS: set[str] = set()
 
 
+PG_ENV_KEYS = (
+    "IFFAR_STUDY_DATABASE_URL",
+    "IFFAR_STUDY_POSTGRES_URL",
+    "DATABASE_URL",
+    "POSTGRES_URL",
+)
+
+
 def _get_pg_url(db_path: Optional[Path] = None) -> str:
-    """Retorna DATABASE_URL normalizada quando não há db_path SQLite explícito."""
+    """Retorna URL PostgreSQL válida quando não há db_path SQLite explícito."""
     if db_path is not None:
         return ""
-    raw = os.environ.get("DATABASE_URL", "").strip()
-    if raw.startswith("postgres://"):
-        raw = raw.replace("postgres://", "postgresql://", 1)
-    return raw
+    for key in PG_ENV_KEYS:
+        raw = os.environ.get(key, "").strip()
+        if raw.startswith("postgres://"):
+            return raw.replace("postgres://", "postgresql://", 1)
+        if raw.startswith("postgresql://"):
+            return raw
+    return ""
 
 
 def is_postgres_active(db_path: Optional[Path] = None) -> bool:

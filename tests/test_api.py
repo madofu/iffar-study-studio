@@ -12,7 +12,8 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-_SAVED_DATABASE_URL = os.environ.pop("DATABASE_URL", None)
+_PG_KEYS = ("IFFAR_STUDY_DATABASE_URL", "IFFAR_STUDY_POSTGRES_URL", "DATABASE_URL", "POSTGRES_URL")
+_SAVED_PG_ENVS = {k: os.environ.pop(k, None) for k in _PG_KEYS}
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -24,7 +25,7 @@ from data.content import ALL_MODULES, ALL_QUESTIONS, MODULES_BY_ID  # noqa: E402
 class TestIFFarStudyOS(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls._saved_env = os.environ.pop("DATABASE_URL", _SAVED_DATABASE_URL)
+        cls._saved_envs = {k: os.environ.pop(k, _SAVED_PG_ENVS.get(k)) for k in _PG_KEYS}
         cls._tmp = tempfile.TemporaryDirectory(prefix="iffar_test_db_")
         cls._orig_db = db.DB_PATH
         db.DB_PATH = Path(cls._tmp.name) / "test_study.db"
@@ -35,8 +36,9 @@ class TestIFFarStudyOS(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         db.DB_PATH = cls._orig_db
-        if cls._saved_env:
-            os.environ["DATABASE_URL"] = cls._saved_env
+        for k, v in cls._saved_envs.items():
+            if v:
+                os.environ[k] = v
         cls._tmp.cleanup()
 
     def test_content_integrity_18_modules_and_150_questions(self):
