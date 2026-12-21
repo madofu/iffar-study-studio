@@ -157,7 +157,7 @@ A língua portuguesa é viva e heterogênea. A gramática normativa padroniza a 
 | Dimensão | Fator de Variação | Exemplos Clássicos |
 |---|---|---|
 | **Diatópica** (geográfica/regional) | Região, estado ou país | *bergamota / mexerica / tangerina*; *aipim / mandioca / macaxeira*; *tu vais* (RS) vs. *você vai* |
-| **Diastrática** (social) | Grupo social, escolaridade, profissão, faixa etária | Jargões técnicos (*deploy, acórdão*), gírias juvenis, variedades populares vs. escolarizadas |
+| **Diastrática** (social) | Grupo social, escolaridade, profissão, faixa etária | Jargões técnicos (*implantação (deploy), acórdão*), gírias juvenis, variedades populares vs. escolarizadas |
 | **Diafásica** (situacional/estilística) | Contexto comunicativo e grau de formalidade | O **mesmo falante** redige um ofício formal no trabalho e usa linguagem coloquial num grupo de amigos |
 | **Diacrônica** (histórica/temporal) | Época histórica | *Vossa Mercê → vosmecê → você*; *pharmácia → farmácia*; arcaísmos (*asinha, outrossim*) |
 | **Diamésica** (meio/modalidade) | Canal utilizado (fala vs. escrita) | Hesitações e marcadores da oralidade (*né, aí, tipo*) vs. planejamento sintático da escrita |
@@ -240,7 +240,7 @@ A língua portuguesa é viva e heterogênea. A gramática normativa padroniza a 
 | Regra | Condição | Exemplos | Observações Críticas |
 |---|---|---|---|
 | **Proparoxítonas** | **Todas** são acentuadas | *médico, público, ínterim, déficit, lâmpada* | Atenção à prosódia: *ínterim* e *protótipo* são proparoxítonas; *rubrica* e *gratuito* são paroxítonas (sem acento!) |
-| **Paroxítonas** | Terminadas em `l, i(s), n, u(s), r, x, ps, ã(s), ão(s), um/uns, om/ons` + **ditongo oral** (seguido ou não de `s`) | *fácil, júri, hífen, vírus, caráter, tórax, bíceps, ímã, órgão, álbum, história, série, túneis* | **NÃO** acentua paroxítonas terminadas em `-ens` (*hifens, itens, jovens, polens*)! |
+| **Paroxítonas** | Terminadas em `l, i(s), n, u(s), r, x, ps, ã(s), ão(s), um/uns, on/ons` + **ditongo oral** (seguido ou não de `s`) | *fácil, júri, hífen, vírus, caráter, tórax, bíceps, ímã, órgão, álbum, elétron, história, série, túneis* | **NÃO** acentua paroxítonas terminadas em `-ens` (*hifens, itens, jovens, polens*)! |
 | **Oxítonas** | Terminadas em `a(s), e(s), o(s), em, ens` | *sofá, café, cipó, também, parabéns* | Oxítonas em `i(s)` ou `u(s)` (ex.: *caqui, urubu*) não levam acento, salvo hiato (*país, baú*) |
 | **Monossílabos tônicos** | Terminados em `a(s), e(s), o(s)` | *pá, pé, mês, pó, nós* | Monossílabo em `-em` não leva acento (*tem, vem*), salvo diferencial de plural (*têm, vêm*) |
 | **Ditongos abertos (`éi, éu, ói`)** | Apenas em **oxítonas** e **monossílabos** | *herói, papéis, anéis, chapéu, céu, dói* | **CAIU** em paroxítonas: *ideia, assembleia, heroico, jiboia, boia, estreia, plateia* |

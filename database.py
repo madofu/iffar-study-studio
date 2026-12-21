@@ -1,11 +1,15 @@
-"""Camada de persistência híbrida (Neon PostgreSQL na nuvem + SQLite local/testes) para o IFFar Study Studio."""
+"""Camada de persistência multiusuário (Neon PostgreSQL na nuvem + SQLite local/testes) para o IFFar Study Studio."""
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
 import json
 import logging
 import os
+import re
+import secrets
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -33,13 +37,36 @@ if load_dotenv is not None:
 
 _INITIALIZED_TARGETS: set[str] = set()
 
-
 PG_ENV_KEYS = (
     "IFFAR_STUDY_DATABASE_URL",
     "IFFAR_STUDY_POSTGRES_URL",
     "DATABASE_URL",
     "POSTGRES_URL",
 )
+
+USERNAME_RE = re.compile(r"^[a-z0-9._-]{3,40}$")
+VALID_HIGHLIGHT_COLORS = {"yellow", "green", "blue", "pink"}
+PBKDF2_ITERATIONS = 310_000
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        algo, iter_str, salt_hex, dk_hex = stored_hash.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        iterations = int(iter_str)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(dk_hex)
+        computed = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+        return hmac.compare_digest(computed, expected)
+    except Exception:
+        return False
 
 
 def _get_pg_url(db_path: Optional[Path] = None) -> str:
@@ -151,6 +178,35 @@ def _insert_returning_row(
     return row or {}
 
 
+def _ensure_column(conn: Any, is_pg: bool, table: str, column: str, ddl_type: str) -> None:
+    if is_pg:
+        cur = _exec(conn, True, f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {ddl_type}")
+        cur.close()
+        return
+    cols = [r["name"] for r in _fetchall(conn, False, f"PRAGMA table_info({table})")]
+    if column not in cols:
+        _exec(conn, False, f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
+
+
+def _seed_user_defaults(conn: Any, is_pg: bool, user_id: int) -> None:
+    defaults = {
+        "daily_goal_minutes": "120",
+        "theme": "dark",
+        "cycle_index": "0",
+        "reader_font_size": "16",
+        "last_activity": "",
+    }
+    sql = (
+        "INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?) ON CONFLICT (user_id, key) DO NOTHING"
+        if is_pg
+        else "INSERT OR IGNORE INTO user_settings (user_id, key, value) VALUES (?, ?, ?)"
+    )
+    for k, v in defaults.items():
+        cur = _exec(conn, is_pg, sql, (user_id, k, v))
+        if is_pg:
+            cur.close()
+
+
 def init_db(db_path: Optional[Path] = None) -> None:
     key = _target_key(db_path)
     with _open_raw_conn(db_path) as (conn, is_pg):
@@ -158,15 +214,37 @@ def init_db(db_path: Optional[Path] = None) -> None:
         float_col = "DOUBLE PRECISION" if is_pg else "REAL"
 
         statements = [
+            f"""
+            CREATE TABLE IF NOT EXISTS users (
+                id {id_col},
+                username TEXT UNIQUE NOT NULL,
+                display_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'student',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            )
+            """,
             """
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS user_settings (
+                user_id INTEGER NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (user_id, key)
             )
             """,
             f"""
             CREATE TABLE IF NOT EXISTS study_sessions (
                 id {id_col},
+                user_id INTEGER NOT NULL DEFAULT 1,
                 study_date TEXT NOT NULL,
                 discipline TEXT NOT NULL,
                 module_id TEXT DEFAULT '',
@@ -177,16 +255,34 @@ def init_db(db_path: Optional[Path] = None) -> None:
             )
             """,
             """
-            CREATE TABLE IF NOT EXISTS module_progress (
-                module_id TEXT PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS user_module_progress (
+                user_id INTEGER NOT NULL,
+                module_id TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'pending',
                 notes TEXT DEFAULT '',
-                updated_at TEXT NOT NULL
+                read_sections_json TEXT DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, module_id)
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS module_highlights (
+                id {id_col},
+                user_id INTEGER NOT NULL,
+                module_id TEXT NOT NULL,
+                section_id TEXT NOT NULL,
+                quote TEXT NOT NULL,
+                prefix TEXT DEFAULT '',
+                suffix TEXT DEFAULT '',
+                color TEXT NOT NULL DEFAULT 'yellow',
+                note TEXT DEFAULT '',
+                created_at TEXT NOT NULL
             )
             """,
             f"""
             CREATE TABLE IF NOT EXISTS question_attempts (
                 id {id_col},
+                user_id INTEGER NOT NULL DEFAULT 1,
                 question_id TEXT NOT NULL,
                 discipline TEXT NOT NULL,
                 module_id TEXT NOT NULL,
@@ -197,14 +293,17 @@ def init_db(db_path: Optional[Path] = None) -> None:
             )
             """,
             """
-            CREATE TABLE IF NOT EXISTS question_bookmarks (
-                question_id TEXT PRIMARY KEY,
-                created_at TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS user_bookmarks (
+                user_id INTEGER NOT NULL,
+                question_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, question_id)
             )
             """,
             f"""
             CREATE TABLE IF NOT EXISTS simulados (
                 id {id_col},
+                user_id INTEGER NOT NULL DEFAULT 1,
                 kind TEXT NOT NULL,
                 total_questions INTEGER NOT NULL,
                 correct_total INTEGER NOT NULL,
@@ -219,14 +318,14 @@ def init_db(db_path: Optional[Path] = None) -> None:
             )
             """,
             """
-            CREATE TABLE IF NOT EXISTS plan_tasks (
-                task_id TEXT PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS user_plan_tasks (
+                user_id INTEGER NOT NULL,
+                task_id TEXT NOT NULL,
                 done INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, task_id)
             )
             """,
-            "CREATE INDEX IF NOT EXISTS idx_study_sessions_date ON study_sessions (study_date)",
-            "CREATE INDEX IF NOT EXISTS idx_question_attempts_qid ON question_attempts (question_id)",
         ]
 
         for stmt in statements:
@@ -234,25 +333,287 @@ def init_db(db_path: Optional[Path] = None) -> None:
             if is_pg:
                 cur.close()
 
-        defaults = {
-            "daily_goal_minutes": "120",
-            "theme": "light",
-            "cycle_index": "0",
-            "reader_font_size": "16",
-            "last_activity": "",
-        }
-        for k, v in defaults.items():
-            sql = (
-                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING"
-                if is_pg
-                else "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)"
-            )
-            cur = _exec(conn, is_pg, sql, (k, v))
+        # Migração idempotente para tabelas criadas antes do suporte multiusuário
+        _ensure_column(conn, is_pg, "study_sessions", "user_id", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, is_pg, "question_attempts", "user_id", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, is_pg, "simulados", "user_id", "INTEGER NOT NULL DEFAULT 1")
+
+        index_statements = [
+            "CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions (user_id)",
+            "CREATE INDEX IF NOT EXISTS idx_study_sessions_user_date ON study_sessions (user_id, study_date)",
+            "CREATE INDEX IF NOT EXISTS idx_question_attempts_user_qid ON question_attempts (user_id, question_id)",
+            "CREATE INDEX IF NOT EXISTS idx_module_highlights_user_mod ON module_highlights (user_id, module_id)",
+        ]
+        for stmt in index_statements:
+            cur = _exec(conn, is_pg, stmt)
             if is_pg:
                 cur.close()
 
+        # Cria usuário administrador inicial automaticamente se a tabela estiver vazia
+        existing_admin = _fetchone(conn, is_pg, "SELECT id FROM users ORDER BY id ASC LIMIT 1")
+        if not existing_admin:
+            admin_user = os.environ.get("ADMIN_USERNAME", "matheus").strip().lower() or "matheus"
+            admin_name = os.environ.get("ADMIN_DISPLAY_NAME", "Matheus").strip() or "Matheus"
+            admin_pass = os.environ.get("ADMIN_PASSWORD", "Iffar@2026").strip() or "Iffar@2026"
+            now_str = datetime.now().isoformat(timespec="seconds")
+            row = _insert_returning_row(
+                conn,
+                is_pg,
+                "users",
+                """
+                INSERT INTO users (username, display_name, password_hash, role, is_active, created_at)
+                VALUES (?, ?, ?, 'admin', 1, ?)
+                """,
+                (admin_user, admin_name, hash_password(admin_pass), now_str),
+            )
+            _seed_user_defaults(conn, is_pg, int(row["id"]))
+        else:
+            _seed_user_defaults(conn, is_pg, int(existing_admin["id"]))
+
     _INITIALIZED_TARGETS.add(key)
 
+
+# -------------------- Usuários e Autenticação --------------------
+
+def _public_user(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "username": row["username"],
+        "display_name": row["display_name"],
+        "role": row["role"],
+        "is_active": bool(row["is_active"]),
+        "created_at": row["created_at"],
+    }
+
+
+def authenticate_user(username: str, password: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    norm = (username or "").strip().lower()
+    if not norm or not password:
+        return None
+    with get_conn(db_path) as (conn, is_pg):
+        row = _fetchone(conn, is_pg, "SELECT * FROM users WHERE username = ?", (norm,))
+    if not row or not bool(row["is_active"]):
+        return None
+    if not verify_password(password, row["password_hash"]):
+        return None
+    return _public_user(row)
+
+
+def create_auth_session(user_id: int, days: int = 30, db_path: Optional[Path] = None) -> str:
+    token = secrets.token_urlsafe(32)
+    now = datetime.now()
+    now_str = now.isoformat(timespec="seconds")
+    exp_str = (now + timedelta(days=days)).isoformat(timespec="seconds")
+    with get_conn(db_path) as (conn, is_pg):
+        cur = _exec(
+            conn,
+            is_pg,
+            "INSERT INTO auth_sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            (token, int(user_id), now_str, exp_str),
+        )
+        if is_pg:
+            cur.close()
+    return token
+
+
+def get_user_by_token(token: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    if not token:
+        return None
+    now_str = datetime.now().isoformat(timespec="seconds")
+    with get_conn(db_path) as (conn, is_pg):
+        row = _fetchone(
+            conn,
+            is_pg,
+            """
+            SELECT u.*, s.expires_at
+            FROM auth_sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token = ?
+            """,
+            (token,),
+        )
+        if not row:
+            return None
+        if not bool(row["is_active"]) or row["expires_at"] < now_str:
+            cur = _exec(conn, is_pg, "DELETE FROM auth_sessions WHERE token = ?", (token,))
+            if is_pg:
+                cur.close()
+            return None
+    return _public_user(row)
+
+
+def delete_auth_session(token: str, db_path: Optional[Path] = None) -> None:
+    if not token:
+        return
+    with get_conn(db_path) as (conn, is_pg):
+        cur = _exec(conn, is_pg, "DELETE FROM auth_sessions WHERE token = ?", (token,))
+        if is_pg:
+            cur.close()
+
+
+def create_user(
+    username: str,
+    display_name: str,
+    password: str,
+    role: str = "student",
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    norm = (username or "").strip().lower()
+    if not USERNAME_RE.match(norm):
+        raise ValueError("Usuário deve ter 3 a 40 caracteres (letras minúsculas, números, ponto, hífen ou _).")
+    clean_name = (display_name or "").strip()
+    if len(clean_name) < 2:
+        raise ValueError("Informe um nome com pelo menos 2 caracteres.")
+    if len(password or "") < 6:
+        raise ValueError("A senha deve ter no mínimo 6 caracteres.")
+    clean_role = "admin" if role == "admin" else "student"
+    now_str = datetime.now().isoformat(timespec="seconds")
+
+    with get_conn(db_path) as (conn, is_pg):
+        exists = _fetchone(conn, is_pg, "SELECT id FROM users WHERE username = ?", (norm,))
+        if exists:
+            raise ValueError(f"O usuário '{norm}' já existe.")
+        row = _insert_returning_row(
+            conn,
+            is_pg,
+            "users",
+            """
+            INSERT INTO users (username, display_name, password_hash, role, is_active, created_at)
+            VALUES (?, ?, ?, ?, 1, ?)
+            """,
+            (norm, clean_name, hash_password(password), clean_role, now_str),
+        )
+        _seed_user_defaults(conn, is_pg, int(row["id"]))
+    return _public_user(row)
+
+
+def list_users_with_stats(db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    with get_conn(db_path) as (conn, is_pg):
+        users = _fetchall(conn, is_pg, "SELECT * FROM users ORDER BY id ASC")
+        sess = _fetchall(conn, is_pg, "SELECT user_id, duration_seconds FROM study_sessions")
+        mods = _fetchall(conn, is_pg, "SELECT user_id, status FROM user_module_progress")
+        atts = _fetchall(conn, is_pg, "SELECT user_id, question_id FROM question_attempts")
+
+    sec_by_u: Dict[int, int] = {}
+    for s in sess:
+        uid = int(s["user_id"])
+        sec_by_u[uid] = sec_by_u.get(uid, 0) + int(s["duration_seconds"])
+
+    mods_by_u: Dict[int, int] = {}
+    for m in mods:
+        if m["status"] in ("completed", "reviewed"):
+            uid = int(m["user_id"])
+            mods_by_u[uid] = mods_by_u.get(uid, 0) + 1
+
+    q_by_u: Dict[int, set[str]] = {}
+    for a in atts:
+        uid = int(a["user_id"])
+        q_by_u.setdefault(uid, set()).add(a["question_id"])
+
+    out = []
+    for u in users:
+        uid = int(u["id"])
+        item = _public_user(u)
+        item["study_minutes"] = round(sec_by_u.get(uid, 0) / 60, 1)
+        item["completed_modules"] = mods_by_u.get(uid, 0)
+        item["answered_questions"] = len(q_by_u.get(uid, set()))
+        out.append(item)
+    return out
+
+
+def update_user(
+    user_id: int,
+    display_name: Optional[str] = None,
+    password: Optional[str] = None,
+    role: Optional[str] = None,
+    is_active: Optional[bool] = None,
+    db_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    with get_conn(db_path) as (conn, is_pg):
+        row = _fetchone(conn, is_pg, "SELECT * FROM users WHERE id = ?", (int(user_id),))
+        if not row:
+            return None
+        new_name = row["display_name"]
+        if display_name is not None:
+            clean = display_name.strip()
+            if len(clean) < 2:
+                raise ValueError("Nome deve ter pelo menos 2 caracteres.")
+            new_name = clean
+        new_hash = row["password_hash"]
+        if password:
+            if len(password) < 6:
+                raise ValueError("A senha deve ter no mínimo 6 caracteres.")
+            new_hash = hash_password(password)
+        new_role = row["role"] if role not in ("admin", "student") else role
+        new_active = int(row["is_active"]) if is_active is None else (1 if is_active else 0)
+
+        cur = _exec(
+            conn,
+            is_pg,
+            "UPDATE users SET display_name = ?, password_hash = ?, role = ?, is_active = ? WHERE id = ?",
+            (new_name, new_hash, new_role, new_active, int(user_id)),
+        )
+        if is_pg:
+            cur.close()
+        if new_active == 0:
+            cur2 = _exec(conn, is_pg, "DELETE FROM auth_sessions WHERE user_id = ?", (int(user_id),))
+            if is_pg:
+                cur2.close()
+        updated = _fetchone(conn, is_pg, "SELECT * FROM users WHERE id = ?", (int(user_id),))
+    return _public_user(updated) if updated else None
+
+
+def delete_user(user_id: int, db_path: Optional[Path] = None) -> bool:
+    uid = int(user_id)
+    with get_conn(db_path) as (conn, is_pg):
+        exists = _fetchone(conn, is_pg, "SELECT id FROM users WHERE id = ?", (uid,))
+        if not exists:
+            return False
+        for tbl in (
+            "auth_sessions",
+            "user_settings",
+            "study_sessions",
+            "user_module_progress",
+            "module_highlights",
+            "question_attempts",
+            "user_bookmarks",
+            "simulados",
+            "user_plan_tasks",
+        ):
+            cur = _exec(conn, is_pg, f"DELETE FROM {tbl} WHERE user_id = ?", (uid,))
+            if is_pg:
+                cur.close()
+        cur = _exec(conn, is_pg, "DELETE FROM users WHERE id = ?", (uid,))
+        deleted = cur.rowcount > 0
+        if is_pg:
+            cur.close()
+    return deleted
+
+
+def change_user_password(
+    user_id: int,
+    current_password: str,
+    new_password: str,
+    db_path: Optional[Path] = None,
+) -> bool:
+    if len(new_password or "") < 6:
+        raise ValueError("A nova senha deve ter no mínimo 6 caracteres.")
+    with get_conn(db_path) as (conn, is_pg):
+        row = _fetchone(conn, is_pg, "SELECT password_hash FROM users WHERE id = ?", (int(user_id),))
+        if not row or not verify_password(current_password, row["password_hash"]):
+            return False
+        cur = _exec(
+            conn,
+            is_pg,
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (hash_password(new_password), int(user_id)),
+        )
+        if is_pg:
+            cur.close()
+    return True
+
+
+# -------------------- Configurações por Usuário --------------------
 
 def _parse_settings_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     raw = {r["key"]: r["value"] for r in rows}
@@ -268,21 +629,22 @@ def _parse_settings_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     return {
         "daily_goal_minutes": int(raw.get("daily_goal_minutes", "120")),
-        "theme": raw.get("theme", "light"),
+        "theme": raw.get("theme", "dark"),
         "cycle_index": int(raw.get("cycle_index", "0")),
         "reader_font_size": int(raw.get("reader_font_size", "16")),
         "last_activity": last_activity,
     }
 
 
-def get_settings(db_path: Optional[Path] = None) -> Dict[str, Any]:
+def get_settings(user_id: int = 1, db_path: Optional[Path] = None) -> Dict[str, Any]:
     with get_conn(db_path) as (conn, is_pg):
-        rows = _fetchall(conn, is_pg, "SELECT key, value FROM settings")
+        rows = _fetchall(conn, is_pg, "SELECT key, value FROM user_settings WHERE user_id = ?", (int(user_id),))
     return _parse_settings_rows(rows)
 
 
-def update_settings(payload: Dict[str, Any], db_path: Optional[Path] = None) -> Dict[str, Any]:
+def update_settings(payload: Dict[str, Any], user_id: int = 1, db_path: Optional[Path] = None) -> Dict[str, Any]:
     allowed = {"daily_goal_minutes", "theme", "cycle_index", "reader_font_size", "last_activity"}
+    uid = int(user_id)
     with get_conn(db_path) as (conn, is_pg):
         for k, v in payload.items():
             if k not in allowed or v is None:
@@ -291,15 +653,17 @@ def update_settings(payload: Dict[str, Any], db_path: Optional[Path] = None) -> 
             cur = _exec(
                 conn,
                 is_pg,
-                "INSERT INTO settings (key, value) VALUES (?, ?) "
-                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                (k, val_str),
+                "INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?) "
+                "ON CONFLICT (user_id, key) DO UPDATE SET value = EXCLUDED.value",
+                (uid, k, val_str),
             )
             if is_pg:
                 cur.close()
-        rows = _fetchall(conn, is_pg, "SELECT key, value FROM settings")
+        rows = _fetchall(conn, is_pg, "SELECT key, value FROM user_settings WHERE user_id = ?", (uid,))
     return _parse_settings_rows(rows)
 
+
+# -------------------- Sessões de Estudo --------------------
 
 def add_study_session(
     discipline: str,
@@ -308,6 +672,7 @@ def add_study_session(
     mode: str = "livre",
     notes: str = "",
     study_date: Optional[str] = None,
+    user_id: int = 1,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     today_str = study_date or date.today().isoformat()
@@ -318,66 +683,188 @@ def add_study_session(
             is_pg,
             "study_sessions",
             """
-            INSERT INTO study_sessions (study_date, discipline, module_id, duration_seconds, mode, notes, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO study_sessions (user_id, study_date, discipline, module_id, duration_seconds, mode, notes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (today_str, discipline, module_id or "", int(duration_seconds), mode, notes or "", now_str),
+            (int(user_id), today_str, discipline, module_id or "", int(duration_seconds), mode, notes or "", now_str),
         )
 
 
-def list_study_sessions(limit: int = 100, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+def list_study_sessions(limit: int = 100, user_id: int = 1, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
     with get_conn(db_path) as (conn, is_pg):
         return _fetchall(
             conn,
             is_pg,
-            "SELECT * FROM study_sessions ORDER BY study_date DESC, id DESC LIMIT ?",
-            (limit,),
+            "SELECT * FROM study_sessions WHERE user_id = ? ORDER BY study_date DESC, id DESC LIMIT ?",
+            (int(user_id), limit),
         )
 
 
-def delete_study_session(session_id: int, db_path: Optional[Path] = None) -> bool:
+def delete_study_session(session_id: int, user_id: int = 1, db_path: Optional[Path] = None) -> bool:
     with get_conn(db_path) as (conn, is_pg):
-        cur = _exec(conn, is_pg, "DELETE FROM study_sessions WHERE id = ?", (session_id,))
+        cur = _exec(conn, is_pg, "DELETE FROM study_sessions WHERE id = ? AND user_id = ?", (session_id, int(user_id)))
         deleted = cur.rowcount > 0
         if is_pg:
             cur.close()
         return deleted
 
 
+# -------------------- Progresso de Apostilas & Marca-Texto --------------------
+
+def _normalize_module_progress_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(row)
+    raw_secs = out.pop("read_sections_json", "[]") or "[]"
+    try:
+        parsed = json.loads(raw_secs)
+        out["read_sections"] = parsed if isinstance(parsed, list) else []
+    except Exception:
+        out["read_sections"] = []
+    return out
+
+
 def set_module_progress(
     module_id: str,
     status: str,
     notes: Optional[str] = None,
+    read_sections: Optional[List[str]] = None,
+    user_id: int = 1,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     now_str = datetime.now().isoformat(timespec="seconds")
+    uid = int(user_id)
     with get_conn(db_path) as (conn, is_pg):
-        existing = _fetchone(conn, is_pg, "SELECT notes FROM module_progress WHERE module_id = ?", (module_id,))
+        existing = _fetchone(
+            conn,
+            is_pg,
+            "SELECT notes, read_sections_json FROM user_module_progress WHERE user_id = ? AND module_id = ?",
+            (uid, module_id),
+        )
         final_notes = notes if notes is not None else (existing["notes"] if existing else "")
+        final_secs_json = (
+            json.dumps(list(dict.fromkeys(read_sections)), ensure_ascii=False)
+            if read_sections is not None
+            else (existing["read_sections_json"] if existing else "[]")
+        )
         cur = _exec(
             conn,
             is_pg,
             """
-            INSERT INTO module_progress (module_id, status, notes, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT (module_id) DO UPDATE SET
+            INSERT INTO user_module_progress (user_id, module_id, status, notes, read_sections_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (user_id, module_id) DO UPDATE SET
                 status = EXCLUDED.status,
                 notes = EXCLUDED.notes,
+                read_sections_json = EXCLUDED.read_sections_json,
                 updated_at = EXCLUDED.updated_at
             """,
-            (module_id, status, final_notes, now_str),
+            (uid, module_id, status, final_notes, final_secs_json, now_str),
         )
         if is_pg:
             cur.close()
-        row = _fetchone(conn, is_pg, "SELECT * FROM module_progress WHERE module_id = ?", (module_id,))
-    return row or {}
+        row = _fetchone(
+            conn,
+            is_pg,
+            "SELECT * FROM user_module_progress WHERE user_id = ? AND module_id = ?",
+            (uid, module_id),
+        )
+    return _normalize_module_progress_row(row) if row else {}
 
 
-def get_all_module_progress(db_path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+def get_all_module_progress(user_id: int = 1, db_path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
     with get_conn(db_path) as (conn, is_pg):
-        rows = _fetchall(conn, is_pg, "SELECT * FROM module_progress")
-    return {r["module_id"]: r for r in rows}
+        rows = _fetchall(conn, is_pg, "SELECT * FROM user_module_progress WHERE user_id = ?", (int(user_id),))
+    return {r["module_id"]: _normalize_module_progress_row(r) for r in rows}
 
+
+def list_module_highlights(module_id: str, user_id: int = 1, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    with get_conn(db_path) as (conn, is_pg):
+        return _fetchall(
+            conn,
+            is_pg,
+            "SELECT * FROM module_highlights WHERE user_id = ? AND module_id = ? ORDER BY id ASC",
+            (int(user_id), module_id),
+        )
+
+
+def add_module_highlight(
+    module_id: str,
+    section_id: str,
+    quote: str,
+    prefix: str = "",
+    suffix: str = "",
+    color: str = "yellow",
+    note: str = "",
+    user_id: int = 1,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    clean_quote = (quote or "").strip()
+    if len(clean_quote) < 2:
+        raise ValueError("Selecione pelo menos 2 caracteres para destacar.")
+    clean_color = color if color in VALID_HIGHLIGHT_COLORS else "yellow"
+    now_str = datetime.now().isoformat(timespec="seconds")
+    with get_conn(db_path) as (conn, is_pg):
+        return _insert_returning_row(
+            conn,
+            is_pg,
+            "module_highlights",
+            """
+            INSERT INTO module_highlights (user_id, module_id, section_id, quote, prefix, suffix, color, note, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(user_id),
+                module_id,
+                section_id,
+                clean_quote[:1200],
+                (prefix or "")[-80:],
+                (suffix or "")[:80],
+                clean_color,
+                (note or "")[:500],
+                now_str,
+            ),
+        )
+
+
+def update_module_highlight(
+    highlight_id: int,
+    color: Optional[str] = None,
+    note: Optional[str] = None,
+    user_id: int = 1,
+    db_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    uid = int(user_id)
+    with get_conn(db_path) as (conn, is_pg):
+        row = _fetchone(conn, is_pg, "SELECT * FROM module_highlights WHERE id = ? AND user_id = ?", (highlight_id, uid))
+        if not row:
+            return None
+        next_color = color if color in VALID_HIGHLIGHT_COLORS else row["color"]
+        next_note = row["note"] if note is None else note[:500]
+        cur = _exec(
+            conn,
+            is_pg,
+            "UPDATE module_highlights SET color = ?, note = ? WHERE id = ? AND user_id = ?",
+            (next_color, next_note, highlight_id, uid),
+        )
+        if is_pg:
+            cur.close()
+        return _fetchone(conn, is_pg, "SELECT * FROM module_highlights WHERE id = ? AND user_id = ?", (highlight_id, uid))
+
+
+def delete_module_highlight(highlight_id: int, user_id: int = 1, db_path: Optional[Path] = None) -> bool:
+    with get_conn(db_path) as (conn, is_pg):
+        cur = _exec(
+            conn,
+            is_pg,
+            "DELETE FROM module_highlights WHERE id = ? AND user_id = ?",
+            (highlight_id, int(user_id)),
+        )
+        deleted = cur.rowcount > 0
+        if is_pg:
+            cur.close()
+        return deleted
+
+
+# -------------------- Questões, Bookmarks e Simulados --------------------
 
 def record_question_attempt(
     question_id: str,
@@ -386,6 +873,7 @@ def record_question_attempt(
     selected_option: str,
     is_correct: bool,
     simulado_id: Optional[int] = None,
+    user_id: int = 1,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     now_str = datetime.now().isoformat(timespec="seconds")
@@ -396,10 +884,10 @@ def record_question_attempt(
             "question_attempts",
             """
             INSERT INTO question_attempts
-                (question_id, discipline, module_id, selected_option, is_correct, simulado_id, answered_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (user_id, question_id, discipline, module_id, selected_option, is_correct, simulado_id, answered_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (question_id, discipline, module_id, selected_option, 1 if is_correct else 0, simulado_id, now_str),
+            (int(user_id), question_id, discipline, module_id, selected_option, 1 if is_correct else 0, simulado_id, now_str),
         )
 
 
@@ -412,6 +900,7 @@ def _summarize_attempts(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]
         wrong_count = (prev["wrong_count"] + (0 if r["is_correct"] else 1)) if prev else (0 if r["is_correct"] else 1)
         summary[qid] = {
             "question_id": qid,
+            "module_id": r.get("module_id", ""),
             "selected_option": r["selected_option"],
             "is_correct": bool(r["is_correct"]),
             "answered_at": r["answered_at"],
@@ -421,36 +910,74 @@ def _summarize_attempts(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]
     return summary
 
 
-def get_latest_attempts_map(db_path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
-    """Retorna a última tentativa de cada questão + contagem total de tentativas."""
+def get_latest_attempts_map(user_id: int = 1, db_path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
     with get_conn(db_path) as (conn, is_pg):
-        rows = _fetchall(conn, is_pg, "SELECT * FROM question_attempts ORDER BY id ASC")
+        rows = _fetchall(
+            conn,
+            is_pg,
+            "SELECT * FROM question_attempts WHERE user_id = ? ORDER BY id ASC",
+            (int(user_id),),
+        )
     return _summarize_attempts(rows)
 
 
-def toggle_bookmark(question_id: str, db_path: Optional[Path] = None) -> bool:
-    now_str = datetime.now().isoformat(timespec="seconds")
+def get_module_question_stats(
+    module_id: str,
+    total_module_questions: int,
+    user_id: int = 1,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
     with get_conn(db_path) as (conn, is_pg):
-        row = _fetchone(conn, is_pg, "SELECT question_id FROM question_bookmarks WHERE question_id = ?", (question_id,))
+        rows = _fetchall(
+            conn,
+            is_pg,
+            "SELECT question_id, module_id, selected_option, is_correct, answered_at "
+            "FROM question_attempts WHERE user_id = ? AND module_id = ? ORDER BY id ASC",
+            (int(user_id), module_id),
+        )
+    latest = _summarize_attempts(rows)
+    answered = len(latest)
+    correct = sum(1 for v in latest.values() if v["is_correct"])
+    wrong = answered - correct
+    acc = round((correct / answered) * 100, 1) if answered else 0.0
+    return {
+        "total": total_module_questions,
+        "answered": answered,
+        "correct": correct,
+        "wrong": wrong,
+        "accuracy_pct": acc,
+    }
+
+
+def toggle_bookmark(question_id: str, user_id: int = 1, db_path: Optional[Path] = None) -> bool:
+    now_str = datetime.now().isoformat(timespec="seconds")
+    uid = int(user_id)
+    with get_conn(db_path) as (conn, is_pg):
+        row = _fetchone(
+            conn,
+            is_pg,
+            "SELECT question_id FROM user_bookmarks WHERE user_id = ? AND question_id = ?",
+            (uid, question_id),
+        )
         if row:
-            cur = _exec(conn, is_pg, "DELETE FROM question_bookmarks WHERE question_id = ?", (question_id,))
+            cur = _exec(conn, is_pg, "DELETE FROM user_bookmarks WHERE user_id = ? AND question_id = ?", (uid, question_id))
             if is_pg:
                 cur.close()
             return False
         cur = _exec(
             conn,
             is_pg,
-            "INSERT INTO question_bookmarks (question_id, created_at) VALUES (?, ?)",
-            (question_id, now_str),
+            "INSERT INTO user_bookmarks (user_id, question_id, created_at) VALUES (?, ?, ?)",
+            (uid, question_id, now_str),
         )
         if is_pg:
             cur.close()
         return True
 
 
-def get_bookmarks(db_path: Optional[Path] = None) -> List[str]:
+def get_bookmarks(user_id: int = 1, db_path: Optional[Path] = None) -> List[str]:
     with get_conn(db_path) as (conn, is_pg):
-        rows = _fetchall(conn, is_pg, "SELECT question_id FROM question_bookmarks")
+        rows = _fetchall(conn, is_pg, "SELECT question_id FROM user_bookmarks WHERE user_id = ?", (int(user_id),))
     return [r["question_id"] for r in rows]
 
 
@@ -465,9 +992,11 @@ def save_simulado_result(
     approved: bool,
     duration_seconds: int,
     details: List[Dict[str, Any]],
+    user_id: int = 1,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     now_str = datetime.now().isoformat(timespec="seconds")
+    uid = int(user_id)
     with get_conn(db_path) as (conn, is_pg):
         row = _insert_returning_row(
             conn,
@@ -475,11 +1004,12 @@ def save_simulado_result(
             "simulados",
             """
             INSERT INTO simulados
-                (kind, total_questions, correct_total, correct_ti, correct_leg, correct_pt,
+                (user_id, kind, total_questions, correct_total, correct_ti, correct_leg, correct_pt,
                  score_points, approved, duration_seconds, details_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                uid,
                 kind,
                 total_questions,
                 correct_total,
@@ -501,10 +1031,11 @@ def save_simulado_result(
                     is_pg,
                     """
                     INSERT INTO question_attempts
-                        (question_id, discipline, module_id, selected_option, is_correct, simulado_id, answered_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                        (user_id, question_id, discipline, module_id, selected_option, is_correct, simulado_id, answered_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
+                        uid,
                         item["question_id"],
                         item["discipline"],
                         item["module_id"],
@@ -522,9 +1053,14 @@ def save_simulado_result(
     return out
 
 
-def list_simulados(limit: int = 20, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+def list_simulados(limit: int = 20, user_id: int = 1, db_path: Optional[Path] = None) -> List[Dict[str, Any]]:
     with get_conn(db_path) as (conn, is_pg):
-        rows = _fetchall(conn, is_pg, "SELECT * FROM simulados ORDER BY id DESC LIMIT ?", (limit,))
+        rows = _fetchall(
+            conn,
+            is_pg,
+            "SELECT * FROM simulados WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            (int(user_id), limit),
+        )
     res = []
     for r in rows:
         item = dict(r)
@@ -534,43 +1070,69 @@ def list_simulados(limit: int = 20, db_path: Optional[Path] = None) -> List[Dict
     return res
 
 
-def toggle_plan_task(task_id: str, done: bool, db_path: Optional[Path] = None) -> Dict[str, Any]:
+def toggle_plan_task(task_id: str, done: bool, user_id: int = 1, db_path: Optional[Path] = None) -> Dict[str, Any]:
     now_str = datetime.now().isoformat(timespec="seconds")
+    uid = int(user_id)
     with get_conn(db_path) as (conn, is_pg):
         cur = _exec(
             conn,
             is_pg,
             """
-            INSERT INTO plan_tasks (task_id, done, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT (task_id) DO UPDATE SET done = EXCLUDED.done, updated_at = EXCLUDED.updated_at
+            INSERT INTO user_plan_tasks (user_id, task_id, done, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (user_id, task_id) DO UPDATE SET done = EXCLUDED.done, updated_at = EXCLUDED.updated_at
             """,
-            (task_id, 1 if done else 0, now_str),
+            (uid, task_id, 1 if done else 0, now_str),
         )
         if is_pg:
             cur.close()
     return {"task_id": task_id, "done": bool(done), "updated_at": now_str}
 
 
-def get_plan_tasks_map(db_path: Optional[Path] = None) -> Dict[str, bool]:
+def get_plan_tasks_map(user_id: int = 1, db_path: Optional[Path] = None) -> Dict[str, bool]:
     with get_conn(db_path) as (conn, is_pg):
-        rows = _fetchall(conn, is_pg, "SELECT task_id, done FROM plan_tasks")
+        rows = _fetchall(conn, is_pg, "SELECT task_id, done FROM user_plan_tasks WHERE user_id = ?", (int(user_id),))
     return {r["task_id"]: bool(r["done"]) for r in rows}
 
 
-def compute_study_analytics(total_modules: int, total_questions: int, db_path: Optional[Path] = None) -> Dict[str, Any]:
+def compute_study_analytics(
+    total_modules: int,
+    total_questions: int,
+    user_id: int = 1,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
     today = date.today()
     today_iso = today.isoformat()
+    uid = int(user_id)
 
-    # Uma única conexão para todas as consultas (latência mínima na Neon!)
     with get_conn(db_path) as (conn, is_pg):
-        settings = _parse_settings_rows(_fetchall(conn, is_pg, "SELECT key, value FROM settings"))
-        sess_rows = _fetchall(conn, is_pg, "SELECT study_date, discipline, duration_seconds FROM study_sessions")
-        mod_rows = _fetchall(conn, is_pg, "SELECT status FROM module_progress")
+        settings = _parse_settings_rows(
+            _fetchall(conn, is_pg, "SELECT key, value FROM user_settings WHERE user_id = ?", (uid,))
+        )
+        sess_rows = _fetchall(
+            conn,
+            is_pg,
+            "SELECT study_date, discipline, duration_seconds FROM study_sessions WHERE user_id = ?",
+            (uid,),
+        )
+        mod_rows = _fetchall(
+            conn,
+            is_pg,
+            "SELECT status FROM user_module_progress WHERE user_id = ?",
+            (uid,),
+        )
         attempt_rows = _fetchall(
             conn,
             is_pg,
-            "SELECT question_id, discipline, selected_option, is_correct, answered_at FROM question_attempts ORDER BY id ASC",
+            "SELECT question_id, discipline, module_id, selected_option, is_correct, answered_at "
+            "FROM question_attempts WHERE user_id = ? ORDER BY id ASC",
+            (uid,),
+        )
+        hl_row = _fetchone(
+            conn,
+            is_pg,
+            "SELECT COUNT(*) AS cnt FROM module_highlights WHERE user_id = ?",
+            (uid,),
         )
 
     daily_seconds: Dict[str, int] = {}
@@ -643,6 +1205,7 @@ def compute_study_analytics(total_modules: int, total_questions: int, db_path: O
         "today_progress_pct": min(100.0, round((today_minutes / max(1, settings["daily_goal_minutes"])) * 100, 1)),
         "total_study_minutes": round(total_seconds / 60, 1),
         "streak_days": streak_days,
+        "total_highlights": int(hl_row["cnt"]) if hl_row else 0,
         "last_14_days": last_14_days,
         "modules": {
             "total": total_modules,
@@ -662,35 +1225,39 @@ def compute_study_analytics(total_modules: int, total_questions: int, db_path: O
     }
 
 
-def export_full_backup(db_path: Optional[Path] = None) -> Dict[str, Any]:
+def export_full_backup(user_id: int = 1, db_path: Optional[Path] = None) -> Dict[str, Any]:
+    uid = int(user_id)
     with get_conn(db_path) as (conn, is_pg):
         return {
             "version": 1,
             "exported_at": datetime.now().isoformat(timespec="seconds"),
-            "settings": _fetchall(conn, is_pg, "SELECT * FROM settings"),
-            "study_sessions": _fetchall(conn, is_pg, "SELECT * FROM study_sessions"),
-            "module_progress": _fetchall(conn, is_pg, "SELECT * FROM module_progress"),
-            "question_attempts": _fetchall(conn, is_pg, "SELECT * FROM question_attempts"),
-            "question_bookmarks": _fetchall(conn, is_pg, "SELECT * FROM question_bookmarks"),
-            "simulados": _fetchall(conn, is_pg, "SELECT * FROM simulados"),
-            "plan_tasks": _fetchall(conn, is_pg, "SELECT * FROM plan_tasks"),
+            "settings": _fetchall(conn, is_pg, "SELECT key, value FROM user_settings WHERE user_id = ?", (uid,)),
+            "study_sessions": _fetchall(conn, is_pg, "SELECT * FROM study_sessions WHERE user_id = ?", (uid,)),
+            "module_progress": _fetchall(conn, is_pg, "SELECT * FROM user_module_progress WHERE user_id = ?", (uid,)),
+            "module_highlights": _fetchall(conn, is_pg, "SELECT * FROM module_highlights WHERE user_id = ?", (uid,)),
+            "question_attempts": _fetchall(conn, is_pg, "SELECT * FROM question_attempts WHERE user_id = ?", (uid,)),
+            "question_bookmarks": _fetchall(conn, is_pg, "SELECT * FROM user_bookmarks WHERE user_id = ?", (uid,)),
+            "simulados": _fetchall(conn, is_pg, "SELECT * FROM simulados WHERE user_id = ?", (uid,)),
+            "plan_tasks": _fetchall(conn, is_pg, "SELECT * FROM user_plan_tasks WHERE user_id = ?", (uid,)),
         }
 
 
-def import_full_backup(data: Dict[str, Any], db_path: Optional[Path] = None) -> Dict[str, int]:
+def import_full_backup(data: Dict[str, Any], user_id: int = 1, db_path: Optional[Path] = None) -> Dict[str, int]:
     if not isinstance(data, dict) or data.get("version") != 1:
         raise ValueError("Arquivo de backup inválido ou versão incompatível.")
+    uid = int(user_id)
 
     with get_conn(db_path) as (conn, is_pg):
         for tbl in (
             "study_sessions",
-            "module_progress",
+            "user_module_progress",
+            "module_highlights",
             "question_attempts",
-            "question_bookmarks",
+            "user_bookmarks",
             "simulados",
-            "plan_tasks",
+            "user_plan_tasks",
         ):
-            cur = _exec(conn, is_pg, f"DELETE FROM {tbl}")
+            cur = _exec(conn, is_pg, f"DELETE FROM {tbl} WHERE user_id = ?", (uid,))
             if is_pg:
                 cur.close()
 
@@ -698,9 +1265,9 @@ def import_full_backup(data: Dict[str, Any], db_path: Optional[Path] = None) -> 
             cur = _exec(
                 conn,
                 is_pg,
-                "INSERT INTO settings (key, value) VALUES (?, ?) "
-                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                (s["key"], str(s["value"])),
+                "INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?) "
+                "ON CONFLICT (user_id, key) DO UPDATE SET value = EXCLUDED.value",
+                (uid, s["key"], str(s["value"])),
             )
             if is_pg:
                 cur.close()
@@ -709,10 +1276,11 @@ def import_full_backup(data: Dict[str, Any], db_path: Optional[Path] = None) -> 
                 conn,
                 is_pg,
                 """
-                INSERT INTO study_sessions (study_date, discipline, module_id, duration_seconds, mode, notes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO study_sessions (user_id, study_date, discipline, module_id, duration_seconds, mode, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    uid,
                     r["study_date"],
                     r["discipline"],
                     r.get("module_id", ""),
@@ -728,8 +1296,38 @@ def import_full_backup(data: Dict[str, Any], db_path: Optional[Path] = None) -> 
             cur = _exec(
                 conn,
                 is_pg,
-                "INSERT INTO module_progress (module_id, status, notes, updated_at) VALUES (?, ?, ?, ?)",
-                (r["module_id"], r["status"], r.get("notes", ""), r["updated_at"]),
+                "INSERT INTO user_module_progress (user_id, module_id, status, notes, read_sections_json, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    uid,
+                    r["module_id"],
+                    r["status"],
+                    r.get("notes", ""),
+                    r.get("read_sections_json", "[]"),
+                    r["updated_at"],
+                ),
+            )
+            if is_pg:
+                cur.close()
+        for r in data.get("module_highlights", []):
+            cur = _exec(
+                conn,
+                is_pg,
+                """
+                INSERT INTO module_highlights (user_id, module_id, section_id, quote, prefix, suffix, color, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uid,
+                    r["module_id"],
+                    r["section_id"],
+                    r["quote"],
+                    r.get("prefix", ""),
+                    r.get("suffix", ""),
+                    r.get("color", "yellow"),
+                    r.get("note", ""),
+                    r["created_at"],
+                ),
             )
             if is_pg:
                 cur.close()
@@ -739,10 +1337,11 @@ def import_full_backup(data: Dict[str, Any], db_path: Optional[Path] = None) -> 
                 is_pg,
                 """
                 INSERT INTO question_attempts
-                    (question_id, discipline, module_id, selected_option, is_correct, simulado_id, answered_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (user_id, question_id, discipline, module_id, selected_option, is_correct, simulado_id, answered_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    uid,
                     r["question_id"],
                     r["discipline"],
                     r["module_id"],
@@ -758,8 +1357,8 @@ def import_full_backup(data: Dict[str, Any], db_path: Optional[Path] = None) -> 
             cur = _exec(
                 conn,
                 is_pg,
-                "INSERT INTO question_bookmarks (question_id, created_at) VALUES (?, ?)",
-                (r["question_id"], r["created_at"]),
+                "INSERT INTO user_bookmarks (user_id, question_id, created_at) VALUES (?, ?, ?)",
+                (uid, r["question_id"], r["created_at"]),
             )
             if is_pg:
                 cur.close()
@@ -769,11 +1368,12 @@ def import_full_backup(data: Dict[str, Any], db_path: Optional[Path] = None) -> 
                 is_pg,
                 """
                 INSERT INTO simulados
-                    (kind, total_questions, correct_total, correct_ti, correct_leg, correct_pt,
+                    (user_id, kind, total_questions, correct_total, correct_ti, correct_leg, correct_pt,
                      score_points, approved, duration_seconds, details_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    uid,
                     r["kind"],
                     int(r["total_questions"]),
                     int(r["correct_total"]),
@@ -793,8 +1393,8 @@ def import_full_backup(data: Dict[str, Any], db_path: Optional[Path] = None) -> 
             cur = _exec(
                 conn,
                 is_pg,
-                "INSERT INTO plan_tasks (task_id, done, updated_at) VALUES (?, ?, ?)",
-                (r["task_id"], int(r["done"]), r["updated_at"]),
+                "INSERT INTO user_plan_tasks (user_id, task_id, done, updated_at) VALUES (?, ?, ?, ?)",
+                (uid, r["task_id"], int(r["done"]), r["updated_at"]),
             )
             if is_pg:
                 cur.close()

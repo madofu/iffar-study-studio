@@ -1,5 +1,5 @@
 """
-IFFar Study Studio — API FastAPI + Servidor Local da Plataforma de Estudos.
+IFFar Study Studio — API FastAPI Multiusuário (Neon Postgres + Vercel).
 Concurso IFFar Edital nº 406/2026 (FUNDATEC) — Analista de TI (Desenvolvedor Python).
 """
 
@@ -10,9 +10,9 @@ import random
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -31,6 +31,7 @@ from data.content import (
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+SESSION_COOKIE = "iffar_study_session"
 
 logger = logging.getLogger("iffar_study.api")
 
@@ -41,8 +42,8 @@ except Exception:
 
 app = FastAPI(
     title="IFFar Study Studio API",
-    description="Plataforma de estudos para Analista de TI (Python) — IFFar 2026 / FUNDATEC",
-    version="1.1.0",
+    description="Plataforma multiusuário de estudos para Analista de TI (Python) — IFFar 2026 / FUNDATEC",
+    version="2.0.0",
 )
 
 app.add_middleware(
@@ -53,7 +54,57 @@ app.add_middleware(
 )
 
 
+# -------------------- Dependências de Autenticação --------------------
+
+def _extract_token(request: Request) -> str:
+    cookie_tok = request.cookies.get(SESSION_COOKIE, "").strip()
+    if cookie_tok:
+        return cookie_tok
+    auth_hdr = request.headers.get("authorization", "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        return auth_hdr[7:].strip()
+    return ""
+
+
+def get_current_user(request: Request) -> Dict[str, Any]:
+    token = _extract_token(request)
+    user = db.get_user_by_token(token) if token else None
+    if not user:
+        raise HTTPException(status_code=401, detail="Sessão expirada ou não autenticada. Faça login.")
+    return user
+
+
+def require_admin(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Acesso restrito ao administrador.")
+    return user
+
+
 # -------------------- Schemas Pydantic --------------------
+
+class LoginPayload(BaseModel):
+    username: str = Field(min_length=2, max_length=60)
+    password: str = Field(min_length=3, max_length=128)
+
+
+class ChangePasswordPayload(BaseModel):
+    current_password: str = Field(min_length=3, max_length=128)
+    new_password: str = Field(min_length=6, max_length=128)
+
+
+class AdminCreateUserPayload(BaseModel):
+    username: str = Field(min_length=3, max_length=40)
+    display_name: str = Field(min_length=2, max_length=80)
+    password: str = Field(min_length=6, max_length=128)
+    role: str = Field(default="student", pattern="^(admin|student)$")
+
+
+class AdminUpdateUserPayload(BaseModel):
+    display_name: Optional[str] = Field(default=None, min_length=2, max_length=80)
+    password: Optional[str] = Field(default=None, min_length=6, max_length=128)
+    role: Optional[str] = Field(default=None, pattern="^(admin|student)$")
+    is_active: Optional[bool] = None
+
 
 class SettingsUpdate(BaseModel):
     daily_goal_minutes: Optional[int] = Field(default=None, ge=15, le=720)
@@ -75,6 +126,21 @@ class SessionCreate(BaseModel):
 class ModuleProgressUpdate(BaseModel):
     status: str = Field(pattern="^(pending|in_progress|completed|reviewed)$")
     notes: Optional[str] = Field(default=None, max_length=2000)
+    read_sections: Optional[List[str]] = None
+
+
+class HighlightCreatePayload(BaseModel):
+    section_id: str = Field(min_length=1, max_length=80)
+    quote: str = Field(min_length=2, max_length=1200)
+    prefix: str = Field(default="", max_length=120)
+    suffix: str = Field(default="", max_length=120)
+    color: str = Field(default="yellow", pattern="^(yellow|green|blue|pink)$")
+    note: str = Field(default="", max_length=500)
+
+
+class HighlightUpdatePayload(BaseModel):
+    color: Optional[str] = Field(default=None, pattern="^(yellow|green|blue|pink)$")
+    note: Optional[str] = Field(default=None, max_length=500)
 
 
 class QuestionAnswerPayload(BaseModel):
@@ -97,22 +163,132 @@ class PlanTaskUpdate(BaseModel):
     done: bool
 
 
-# -------------------- Rotas de Metadados & Dashboard --------------------
+# -------------------- Rotas Públicas & Autenticação --------------------
 
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
     return {
         "status": "ok",
         "storage": "neon_postgres" if db.is_postgres_active() else "sqlite",
+        "auth": True,
         "modules": len(ALL_MODULES),
         "questions": len(ALL_QUESTIONS),
     }
 
 
+@app.get("/api/auth/me")
+def auth_me(request: Request) -> Dict[str, Any]:
+    token = _extract_token(request)
+    user = db.get_user_by_token(token) if token else None
+    if not user:
+        return {"authenticated": False, "user": None}
+    return {"authenticated": True, "user": user}
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: LoginPayload, request: Request, response: Response) -> Dict[str, Any]:
+    user = db.authenticate_user(payload.username, payload.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Usuário ou senha inválidos.")
+    token = db.create_auth_session(user["id"])
+    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        max_age=30 * 24 * 3600,
+        path="/",
+    )
+    return {"authenticated": True, "user": user, "token": token}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response) -> Dict[str, Any]:
+    token = _extract_token(request)
+    if token:
+        db.delete_auth_session(token)
+    response.delete_cookie(key=SESSION_COOKIE, path="/")
+    return {"authenticated": False}
+
+
+@app.post("/api/auth/change-password")
+def auth_change_password(
+    payload: ChangePasswordPayload,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    try:
+        ok = db.change_user_password(user["id"], payload.current_password, payload.new_password)
+    except ValueError as ex:
+        raise HTTPException(status_code=400, detail=str(ex)) from ex
+    if not ok:
+        raise HTTPException(status_code=400, detail="Senha atual incorreta.")
+    return {"updated": True}
+
+
+# -------------------- Gestão de Usuários (Somente Admin) --------------------
+
+@app.get("/api/admin/users")
+def admin_list_users(_: Dict[str, Any] = Depends(require_admin)) -> List[Dict[str, Any]]:
+    return db.list_users_with_stats()
+
+
+@app.post("/api/admin/users")
+def admin_create_user(
+    payload: AdminCreateUserPayload,
+    _: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    try:
+        created = db.create_user(payload.username, payload.display_name, payload.password, payload.role)
+    except ValueError as ex:
+        raise HTTPException(status_code=400, detail=str(ex)) from ex
+    return {"user": created}
+
+
+@app.patch("/api/admin/users/{user_id}")
+def admin_update_user(
+    user_id: int,
+    payload: AdminUpdateUserPayload,
+    admin: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    if user_id == admin["id"] and payload.is_active is False:
+        raise HTTPException(status_code=400, detail="Você não pode desativar o próprio usuário administrador.")
+    try:
+        updated = db.update_user(
+            user_id=user_id,
+            display_name=payload.display_name,
+            password=payload.password,
+            role=payload.role,
+            is_active=payload.is_active,
+        )
+    except ValueError as ex:
+        raise HTTPException(status_code=400, detail=str(ex)) from ex
+    if not updated:
+        raise HTTPException(status_code=404, detail="Usuário não encontrado.")
+    return {"user": updated}
+
+
+@app.delete("/api/admin/users/{user_id}")
+def admin_delete_user(
+    user_id: int,
+    admin: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    if user_id == admin["id"]:
+        raise HTTPException(status_code=400, detail="Você não pode excluir o próprio usuário administrador.")
+    deleted = db.delete_user(user_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Usuário não encontrado.")
+    return {"deleted": True}
+
+
+# -------------------- Dashboard & Configurações --------------------
+
 @app.get("/api/bootstrap")
-def bootstrap() -> Dict[str, Any]:
-    analytics = db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS))
-    mod_prog = db.get_all_module_progress()
+def bootstrap(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    uid = user["id"]
+    analytics = db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS), user_id=uid)
+    mod_prog = db.get_all_module_progress(user_id=uid)
     q_counts = get_questions_count_by_module()
     modules_summary = []
     for m in ALL_MODULES:
@@ -128,47 +304,56 @@ def bootstrap() -> Dict[str, Any]:
                 "priority": m["priority"],
                 "estimated_minutes": m["estimated_minutes"],
                 "sections_count": len(m["sections"]),
+                "read_sections_count": len(mp.get("read_sections", [])),
                 "questions_count": q_counts.get(m["id"], 0),
                 "status": mp.get("status", "pending"),
                 "updated_at": mp.get("updated_at", ""),
             }
         )
 
-    plan_tasks_map = db.get_plan_tasks_map()
+    plan_tasks_map = db.get_plan_tasks_map(user_id=uid)
     weeks_with_state = []
     for w in STUDY_WEEKS:
-        tasks = [
-            {**t, "done": plan_tasks_map.get(t["id"], False)}
-            for t in w["tasks"]
-        ]
+        tasks = [{**t, "done": plan_tasks_map.get(t["id"], False)} for t in w["tasks"]]
         weeks_with_state.append({**w, "tasks": tasks})
 
     return {
+        "user": user,
         "exam": EXAM_INFO,
         "disciplines": DISCIPLINES,
         "cycle_blocks": CYCLE_BLOCKS,
         "analytics": analytics,
         "modules": modules_summary,
         "weeks": weeks_with_state,
-        "recent_sessions": db.list_study_sessions(limit=25),
-        "recent_simulados": db.list_simulados(limit=10),
+        "recent_sessions": db.list_study_sessions(limit=25, user_id=uid),
+        "recent_simulados": db.list_simulados(limit=10, user_id=uid),
     }
 
 
 @app.patch("/api/settings")
-def patch_settings(payload: SettingsUpdate) -> Dict[str, Any]:
-    return db.update_settings(payload.model_dump(exclude_none=True))
+def patch_settings(
+    payload: SettingsUpdate,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    return db.update_settings(payload.model_dump(exclude_none=True), user_id=user["id"])
 
 
 # -------------------- Sessões de Estudo (Cronômetro) --------------------
 
 @app.get("/api/sessions")
-def get_sessions(limit: int = Query(default=100, ge=1, le=500)) -> List[Dict[str, Any]]:
-    return db.list_study_sessions(limit=limit)
+def get_sessions(
+    limit: int = Query(default=100, ge=1, le=500),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> List[Dict[str, Any]]:
+    return db.list_study_sessions(limit=limit, user_id=user["id"])
 
 
 @app.post("/api/sessions")
-def create_session(payload: SessionCreate) -> Dict[str, Any]:
+def create_session(
+    payload: SessionCreate,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    uid = user["id"]
     session = db.add_study_session(
         discipline=payload.discipline,
         duration_seconds=payload.duration_seconds,
@@ -176,34 +361,39 @@ def create_session(payload: SessionCreate) -> Dict[str, Any]:
         mode=payload.mode,
         notes=payload.notes,
         study_date=payload.study_date,
+        user_id=uid,
     )
-    # Avança o ciclo se sessão >= 20 min
     if payload.duration_seconds >= 1200:
-        cur = db.get_settings()["cycle_index"]
-        db.update_settings({"cycle_index": (cur + 1) % len(CYCLE_BLOCKS)})
-    analytics = db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS))
+        cur = db.get_settings(user_id=uid)["cycle_index"]
+        db.update_settings({"cycle_index": (cur + 1) % len(CYCLE_BLOCKS)}, user_id=uid)
+    analytics = db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS), user_id=uid)
     return {"session": session, "analytics": analytics}
 
 
 @app.delete("/api/sessions/{session_id}")
-def remove_session(session_id: int) -> Dict[str, Any]:
-    deleted = db.delete_study_session(session_id)
+def remove_session(
+    session_id: int,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    uid = user["id"]
+    deleted = db.delete_study_session(session_id, user_id=uid)
     if not deleted:
         raise HTTPException(status_code=404, detail="Sessão não encontrada.")
     return {
         "deleted": True,
-        "analytics": db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS)),
+        "analytics": db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS), user_id=uid),
     }
 
 
-# -------------------- Apostilas (Módulos) --------------------
+# -------------------- Apostilas (Módulos) e Marca-Texto --------------------
 
 @app.get("/api/modules")
 def list_modules(
     discipline: Optional[str] = None,
     q: Optional[str] = None,
+    user: Dict[str, Any] = Depends(get_current_user),
 ) -> List[Dict[str, Any]]:
-    mod_prog = db.get_all_module_progress()
+    mod_prog = db.get_all_module_progress(user_id=user["id"])
     q_counts = get_questions_count_by_module()
     query_low = (q or "").strip().lower()
     items = []
@@ -233,6 +423,7 @@ def list_modules(
                 "priority": m["priority"],
                 "estimated_minutes": m["estimated_minutes"],
                 "sections_count": len(m["sections"]),
+                "read_sections_count": len(mp.get("read_sections", [])),
                 "questions_count": q_counts.get(m["id"], 0),
                 "status": mp.get("status", "pending"),
                 "updated_at": mp.get("updated_at", ""),
@@ -242,30 +433,101 @@ def list_modules(
 
 
 @app.get("/api/modules/{module_id}")
-def get_module_detail(module_id: str) -> Dict[str, Any]:
+def get_module_detail(
+    module_id: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
     mod = MODULES_BY_ID.get(module_id)
     if not mod:
         raise HTTPException(status_code=404, detail="Apostila não encontrada.")
-    prog = db.get_all_module_progress().get(module_id, {})
+    uid = user["id"]
+    prog = db.get_all_module_progress(user_id=uid).get(module_id, {})
     q_counts = get_questions_count_by_module()
+    q_total = q_counts.get(module_id, 0)
     return {
         **mod,
-        "questions_count": q_counts.get(module_id, 0),
+        "questions_count": q_total,
         "status": prog.get("status", "pending"),
         "notes": prog.get("notes", ""),
+        "read_sections": prog.get("read_sections", []),
         "updated_at": prog.get("updated_at", ""),
+        "highlights": db.list_module_highlights(module_id, user_id=uid),
+        "module_stats": db.get_module_question_stats(module_id, q_total, user_id=uid),
     }
 
 
 @app.put("/api/modules/{module_id}/progress")
-def update_module_prog(module_id: str, payload: ModuleProgressUpdate) -> Dict[str, Any]:
+def update_module_prog(
+    module_id: str,
+    payload: ModuleProgressUpdate,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
     if module_id not in MODULES_BY_ID:
         raise HTTPException(status_code=404, detail="Apostila não encontrada.")
-    prog = db.set_module_progress(module_id, payload.status, payload.notes)
+    uid = user["id"]
+    prog = db.set_module_progress(
+        module_id=module_id,
+        status=payload.status,
+        notes=payload.notes,
+        read_sections=payload.read_sections,
+        user_id=uid,
+    )
     return {
         "progress": prog,
-        "analytics": db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS)),
+        "analytics": db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS), user_id=uid),
     }
+
+
+@app.post("/api/modules/{module_id}/highlights")
+def create_highlight(
+    module_id: str,
+    payload: HighlightCreatePayload,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    if module_id not in MODULES_BY_ID:
+        raise HTTPException(status_code=404, detail="Apostila não encontrada.")
+    try:
+        hl = db.add_module_highlight(
+            module_id=module_id,
+            section_id=payload.section_id,
+            quote=payload.quote,
+            prefix=payload.prefix,
+            suffix=payload.suffix,
+            color=payload.color,
+            note=payload.note,
+            user_id=user["id"],
+        )
+    except ValueError as ex:
+        raise HTTPException(status_code=400, detail=str(ex)) from ex
+    return {"highlight": hl}
+
+
+@app.patch("/api/highlights/{highlight_id}")
+def patch_highlight(
+    highlight_id: int,
+    payload: HighlightUpdatePayload,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    hl = db.update_module_highlight(
+        highlight_id=highlight_id,
+        color=payload.color,
+        note=payload.note,
+        user_id=user["id"],
+    )
+    if not hl:
+        raise HTTPException(status_code=404, detail="Marcação não encontrada.")
+    return {"highlight": hl}
+
+
+@app.delete("/api/highlights/{highlight_id}")
+def remove_highlight(
+    highlight_id: int,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    deleted = db.delete_module_highlight(highlight_id=highlight_id, user_id=user["id"])
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Marcação não encontrada.")
+    return {"deleted": True}
 
 
 # -------------------- Banco de Questões --------------------
@@ -277,9 +539,11 @@ def list_questions(
     difficulty: Optional[str] = None,
     status: Optional[str] = None,
     q: Optional[str] = None,
+    user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    attempts = db.get_latest_attempts_map()
-    bookmarks = set(db.get_bookmarks())
+    uid = user["id"]
+    attempts = db.get_latest_attempts_map(user_id=uid)
+    bookmarks = set(db.get_bookmarks(user_id=uid))
     query_low = (q or "").strip().lower()
 
     results = []
@@ -327,10 +591,15 @@ def list_questions(
 
 
 @app.post("/api/questions/{question_id}/answer")
-def answer_question(question_id: str, payload: QuestionAnswerPayload) -> Dict[str, Any]:
+def answer_question(
+    question_id: str,
+    payload: QuestionAnswerPayload,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
     q = QUESTIONS_BY_ID.get(question_id)
     if not q:
         raise HTTPException(status_code=404, detail="Questão não encontrada.")
+    uid = user["id"]
     is_correct = payload.selected_option == q["answer"]
     attempt = db.record_question_attempt(
         question_id=q["id"],
@@ -338,6 +607,7 @@ def answer_question(question_id: str, payload: QuestionAnswerPayload) -> Dict[st
         module_id=q["module_id"],
         selected_option=payload.selected_option,
         is_correct=is_correct,
+        user_id=uid,
     )
     return {
         "question_id": q["id"],
@@ -346,15 +616,18 @@ def answer_question(question_id: str, payload: QuestionAnswerPayload) -> Dict[st
         "is_correct": is_correct,
         "explanation": q["explanation"],
         "attempt": attempt,
-        "analytics": db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS)),
+        "analytics": db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS), user_id=uid),
     }
 
 
 @app.post("/api/questions/{question_id}/bookmark")
-def toggle_question_bookmark(question_id: str) -> Dict[str, Any]:
+def toggle_question_bookmark(
+    question_id: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
     if question_id not in QUESTIONS_BY_ID:
         raise HTTPException(status_code=404, detail="Questão não encontrada.")
-    bookmarked = db.toggle_bookmark(question_id)
+    bookmarked = db.toggle_bookmark(question_id, user_id=user["id"])
     return {"question_id": question_id, "bookmarked": bookmarked}
 
 
@@ -377,8 +650,11 @@ def _pick_balanced(pool: List[Dict], count: int, attempts: Dict[str, Dict], prio
 
 
 @app.post("/api/simulado/generate")
-def generate_simulado(payload: SimuladoGeneratePayload) -> Dict[str, Any]:
-    attempts = db.get_latest_attempts_map()
+def generate_simulado(
+    payload: SimuladoGeneratePayload,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    attempts = db.get_latest_attempts_map(user_id=user["id"])
 
     if payload.kind == "erros":
         wrong_pool = [q for q in ALL_QUESTIONS if q["id"] in attempts and not attempts[q["id"]]["is_correct"]]
@@ -396,13 +672,11 @@ def generate_simulado(payload: SimuladoGeneratePayload) -> Dict[str, Any]:
         pt_pool = [q for q in ALL_QUESTIONS if q["discipline"] == "portugues"]
 
         if payload.kind == "completo":
-            # Distribuição OFICIAL do Anexo III do Edital IFFar 406/2026: 10 PT + 15 LEG + 25 TI = 50 questões
             pt_sel = _pick_balanced(pt_pool, 10, attempts, payload.prioritize_unanswered)
             leg_sel = _pick_balanced(leg_pool, 15, attempts, payload.prioritize_unanswered)
             ti_sel = _pick_balanced(ti_pool, 25, attempts, payload.prioritize_unanswered)
-            duration_limit = 210 * 60  # 3h30min
+            duration_limit = 210 * 60
         else:
-            # Mini-simulado proporcional (4 PT + 6 LEG + 10 TI = 20 questões em 1h20)
             pt_sel = _pick_balanced(pt_pool, 4, attempts, payload.prioritize_unanswered)
             leg_sel = _pick_balanced(leg_pool, 6, attempts, payload.prioritize_unanswered)
             ti_sel = _pick_balanced(ti_pool, 10, attempts, payload.prioritize_unanswered)
@@ -437,7 +711,11 @@ def generate_simulado(payload: SimuladoGeneratePayload) -> Dict[str, Any]:
 
 
 @app.post("/api/simulado/submit")
-def submit_simulado(payload: SimuladoSubmitPayload) -> Dict[str, Any]:
+def submit_simulado(
+    payload: SimuladoSubmitPayload,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    uid = user["id"]
     correct_ti = 0
     correct_leg = 0
     correct_pt = 0
@@ -485,7 +763,6 @@ def submit_simulado(payload: SimuladoSubmitPayload) -> Dict[str, Any]:
     correct_total = correct_ti + correct_leg + correct_pt
 
     if payload.kind == "completo" and total_q == 50:
-        # Fórmula oficial Edital item 11.3: DPO = 2 * (CG + CE)
         score_points = float(2 * correct_total)
         approved = (
             score_points >= 50.0
@@ -508,9 +785,9 @@ def submit_simulado(payload: SimuladoSubmitPayload) -> Dict[str, Any]:
         approved=approved,
         duration_seconds=payload.duration_seconds,
         details=details,
+        user_id=uid,
     )
 
-    # Também computa o tempo do simulado no histórico de estudo do dia!
     if payload.duration_seconds >= 60:
         db.add_study_session(
             discipline="ti",
@@ -518,6 +795,7 @@ def submit_simulado(payload: SimuladoSubmitPayload) -> Dict[str, Any]:
             module_id="",
             mode=f"simulado_{payload.kind}",
             notes=f"Simulado {payload.kind}: {correct_total}/{total_q} acertos ({score_points:.1f} pts)",
+            user_id=uid,
         )
 
     return {
@@ -527,39 +805,47 @@ def submit_simulado(payload: SimuladoSubmitPayload) -> Dict[str, Any]:
             "legislacao": {"correct": correct_leg, "total": total_leg, "min_required": 2 if payload.kind == "completo" else 0},
             "portugues": {"correct": correct_pt, "total": total_pt, "min_required": 2 if payload.kind == "completo" else 0},
         },
-        "analytics": db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS)),
+        "analytics": db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS), user_id=uid),
     }
 
 
 @app.get("/api/simulados")
-def get_simulados() -> List[Dict[str, Any]]:
-    return db.list_simulados(limit=25)
+def get_simulados(user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
+    return db.list_simulados(limit=25, user_id=user["id"])
 
 
-# -------------------- Plano de 6 Semanas & Backup Trabalho <-> Casa --------------------
+# -------------------- Plano de 6 Semanas & Backup --------------------
 
 @app.put("/api/plan/tasks/{task_id}")
-def update_plan_task(task_id: str, payload: PlanTaskUpdate) -> Dict[str, Any]:
-    return db.toggle_plan_task(task_id, payload.done)
+def update_plan_task(
+    task_id: str,
+    payload: PlanTaskUpdate,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    return db.toggle_plan_task(task_id, payload.done, user_id=user["id"])
 
 
 @app.get("/api/backup/export")
-def export_backup() -> JSONResponse:
+def export_backup(user: Dict[str, Any] = Depends(get_current_user)) -> JSONResponse:
     return JSONResponse(
-        content=db.export_full_backup(),
+        content=db.export_full_backup(user_id=user["id"]),
         headers={"Content-Disposition": 'attachment; filename="iffar_study_backup.json"'},
     )
 
 
 @app.post("/api/backup/import")
-def import_backup(payload: Dict[str, Any]) -> Dict[str, Any]:
+def import_backup(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    uid = user["id"]
     try:
-        counts = db.import_full_backup(payload)
+        counts = db.import_full_backup(payload, user_id=uid)
     except ValueError as ex:
         raise HTTPException(status_code=400, detail=str(ex)) from ex
     return {
         "imported": counts,
-        "analytics": db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS)),
+        "analytics": db.compute_study_analytics(len(ALL_MODULES), len(ALL_QUESTIONS), user_id=uid),
     }
 
 

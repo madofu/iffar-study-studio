@@ -1,5 +1,6 @@
+import { applyHighlightsToArticle, extractSelectionContext } from "./highlighter.js";
 import { escapeHtml, renderMarkdown } from "./markdown.js";
-import { dataClient } from "./storage.js";
+import { dataClient, setUnauthorizedHandler } from "./storage.js";
 
 /* ==========================================================================
    IFFar Study Studio — Vibrant Block Dashboard & Full-Width Reader App
@@ -26,6 +27,10 @@ const ICONS = {
   sun: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`,
   moon: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
   chevronRight: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>`,
+  lightbulb: `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg>`,
+  highlighter: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>`,
+  sparkles: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/></svg>`,
+  globe: `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`,
 };
 
 const VIEW_TITLES = {
@@ -50,8 +55,13 @@ const STATUS_LABELS = {
 };
 
 const state = {
+  user: null,
   view: "dashboard",
   bootstrap: null,
+  accountTab: "users",
+  adminUsers: [],
+  pendingHighlight: null,
+  editingHighlightId: null,
   timer: {
     mode: "livre",
     running: false,
@@ -131,6 +141,53 @@ function applyTheme(theme) {
   const icon = document.getElementById("themeIcon");
   if (label) label.textContent = isDark ? "Modo claro" : "Modo escuro";
   if (icon) icon.innerHTML = isDark ? ICONS.sun : ICONS.moon;
+  const loginLabel = document.getElementById("loginThemeLabel");
+  const loginIcon = document.getElementById("loginThemeIcon");
+  if (loginLabel) loginLabel.textContent = isDark ? "Modo claro" : "Modo escuro";
+  if (loginIcon) loginIcon.innerHTML = isDark ? ICONS.sun : ICONS.moon;
+}
+
+function getInitials(name) {
+  const parts = String(name || "US").trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  return String(name || "US").slice(0, 2).toUpperCase();
+}
+
+function syncUserBadge() {
+  const u = state.user;
+  if (!u) return;
+  const av = document.getElementById("sidebarUserAvatar");
+  const nm = document.getElementById("sidebarUserName");
+  const rl = document.getElementById("sidebarUserRole");
+  const accLbl = document.getElementById("btnAccountLabel");
+  if (av) av.textContent = getInitials(u.display_name || u.username);
+  if (nm) nm.textContent = u.display_name || u.username;
+  if (rl) rl.textContent = u.role === "admin" ? "Administrador" : "Estudante";
+  if (accLbl) accLbl.textContent = u.role === "admin" ? "Usuários" : "Minha senha";
+}
+
+function showLoginScreen() {
+  cleanupSectionObserver();
+  hideHighlightBars();
+  pauseStudyTimer();
+  state.user = null;
+  state.bootstrap = null;
+  document.getElementById("appShell").classList.add("hidden");
+  document.getElementById("loginScreen").classList.remove("hidden");
+  const err = document.getElementById("loginError");
+  if (err) {
+    err.classList.add("hidden");
+    err.textContent = "";
+  }
+  const passEl = document.getElementById("loginPassword");
+  if (passEl) passEl.value = "";
+  document.getElementById("loginUsername")?.focus();
+}
+
+function showAppShell() {
+  document.getElementById("loginScreen").classList.add("hidden");
+  document.getElementById("appShell").classList.remove("hidden");
+  syncUserBadge();
 }
 
 function applyReaderFontSize(px) {
@@ -286,22 +343,44 @@ async function loadBootstrap() {
   try {
     const data = await dataClient.getBootstrap();
     state.bootstrap = data;
+    if (data.user) state.user = data.user;
+    showAppShell();
     applyTheme(data.analytics.settings.theme);
     applyReaderFontSize(data.analytics.settings.reader_font_size || 16.5);
     syncChrome();
     renderView();
   } catch (err) {
+    if (err.status === 401) {
+      showLoginScreen();
+      return;
+    }
     const main = document.getElementById("mainContent");
     main.innerHTML = `
       <div class="error-banner" role="alert">
         <div>
-          <strong>Falha ao conectar ao servidor local.</strong>
+          <strong>Falha ao conectar ao servidor.</strong>
           <div style="margin-top:4px;font-size:0.88rem;">${escapeHtml(err.message)}</div>
         </div>
         <button type="button" id="btnRetryBootstrap" class="btn btn-sm">Tentar novamente</button>
       </div>
     `;
     document.getElementById("btnRetryBootstrap")?.addEventListener("click", loadBootstrap);
+  }
+}
+
+async function initAuthAndBoot() {
+  applyTheme(localStorage.getItem("iffar_login_theme") || "dark");
+  try {
+    const me = await dataClient.getAuthMe();
+    if (!me || !me.authenticated || !me.user) {
+      showLoginScreen();
+      return;
+    }
+    state.user = me.user;
+    showAppShell();
+    await loadBootstrap();
+  } catch (_) {
+    showLoginScreen();
   }
 }
 
@@ -973,7 +1052,27 @@ function renderApostilas(container) {
   });
 }
 
+function hideHighlightBars() {
+  document.getElementById("hlToolbar")?.classList.add("hidden");
+  document.getElementById("hlEditPopover")?.classList.add("hidden");
+  state.pendingHighlight = null;
+  state.editingHighlightId = null;
+}
+
+function positionFloatingBar(barEl, rect) {
+  barEl.classList.remove("hidden");
+  const bw = barEl.offsetWidth || 210;
+  const bh = barEl.offsetHeight || 42;
+  let left = rect.left + rect.width / 2 - bw / 2;
+  let top = rect.top - bh - 10;
+  left = Math.max(12, Math.min(window.innerWidth - bw - 12, left));
+  if (top < 12) top = rect.bottom + 10;
+  barEl.style.left = `${Math.round(left)}px`;
+  barEl.style.top = `${Math.round(top)}px`;
+}
+
 function renderApostilaFullReader(container) {
+  hideHighlightBars();
   const { modules } = state.bootstrap;
   const detail = state.reader.moduleDetail;
 
@@ -991,6 +1090,12 @@ function renderApostilaFullReader(container) {
   const currentIdx = modules.findIndex((m) => m.id === detail.id);
   const prevMod = currentIdx > 0 ? modules[currentIdx - 1] : null;
   const nextMod = currentIdx >= 0 && currentIdx < modules.length - 1 ? modules[currentIdx + 1] : null;
+  const readSet = new Set(detail.read_sections || []);
+  const readCount = detail.sections.filter((s) => readSet.has(s.id)).length;
+  const readPct = Math.round((readCount / Math.max(1, detail.sections.length)) * 100);
+  const highlights = detail.highlights || [];
+  const glossary = detail.glossary || [];
+  const mStats = detail.module_stats || { total: detail.questions_count, answered: 0, correct: 0, wrong: 0, accuracy_pct: 0 };
 
   container.innerHTML = `
     <!-- Cabeçalho Colorido em Largura Total -->
@@ -1004,6 +1109,10 @@ function renderApostilaFullReader(container) {
           <span class="tag tag-${detail.discipline}">${escapeHtml(detail.discipline_label)}</span>
           <span class="tag ${detail.priority === "Alta" ? "tag-warning" : "tag-neutral"}">Prioridade ${escapeHtml(detail.priority)}</span>
           <span class="tag tag-neutral tabular">~${detail.estimated_minutes} min de leitura</span>
+          <span class="hl-hint-chip" title="Selecione qualquer trecho da apostila com o mouse para grifar em 4 cores">
+            ${ICONS.highlighter}
+            <span>Marca-texto ativo · Selecione texto para grifar</span>
+          </span>
         </div>
 
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -1028,27 +1137,101 @@ function renderApostilaFullReader(container) {
         <h1 class="reader-headline">${escapeHtml(detail.title)}</h1>
         <p class="reader-subtitle">${escapeHtml(detail.subtitle)}</p>
       </div>
+
+      <div class="reader-progress-strip">
+        <span class="tabular" style="font-size:0.84rem;font-weight:700;color:var(--text-secondary);">
+          Leitura: <strong style="color:var(--text-primary);">${readCount}/${detail.sections.length} seções (${readPct}%)</strong>
+        </span>
+        <div class="reader-progress-track" role="progressbar" aria-valuenow="${readPct}" aria-valuemin="0" aria-valuemax="100">
+          <div class="reader-progress-fill" style="width:${readPct}%"></div>
+        </div>
+        <span class="tabular" style="font-size:0.84rem;font-weight:700;color:var(--text-secondary);">
+          Validação prática: <strong style="color:var(--text-primary);">${mStats.answered > 0 ? `${mStats.correct}/${mStats.answered} acertos (${mStats.accuracy_pct}%)` : `0/${mStats.total} respondidas`}</strong>
+        </span>
+      </div>
     </section>
 
-    <!-- Corpo Largo (Conteúdo Principal Amplo + Sumário Lateral Compacto) -->
+    <!-- Corpo Largo (Conteúdo Principal Amplo + Sumário & Marca-Texto Lateral) -->
     <div class="reader-full-body">
-      <article class="reader-article-main" aria-label="Texto completo da apostila">
+      <article id="readerArticleMain" class="reader-article-main" aria-label="Texto completo da apostila">
+        ${
+          glossary.length > 0
+            ? `<details class="glossary-panel" ${detail.discipline === "ti" ? "open" : ""}>
+                 <summary class="glossary-summary">
+                   <span style="display:inline-flex;align-items:center;gap:8px;">
+                     ${ICONS.globe}
+                     <span>Dicionário Rápido ${detail.discipline === "ti" ? "(Inglês ↔ Português)" : "(Termos-Chave em Português Claro)"}</span>
+                   </span>
+                   <span class="tag tag-neutral tabular">${glossary.length} termos</span>
+                 </summary>
+                 <div class="glossary-grid">
+                   ${glossary
+                     .map(
+                       (g) => `
+                     <div class="glossary-item">
+                       <div class="glossary-term-line">
+                         <span class="glossary-term">${escapeHtml(g.term)}</span>
+                         <span style="color:var(--text-muted);">→</span>
+                         <span class="glossary-pt">${escapeHtml(g.pt)}</span>
+                       </div>
+                       <div class="glossary-meaning">${escapeHtml(g.meaning)}</div>
+                     </div>`
+                     )
+                     .join("")}
+                 </div>
+               </details>`
+            : ""
+        }
+
         ${detail.sections
-          .map(
-            (s) => `
+          .map((s) => {
+            const isRead = readSet.has(s.id);
+            return `
           <section id="sec-${escapeHtml(s.id)}" class="editorial-section">
-            <h2>${escapeHtml(s.heading)}</h2>
-            <div class="prose">${renderMarkdown(s.body_md)}</div>
+            <div class="sec-head-row">
+              <h2>${escapeHtml(s.heading)}</h2>
+              <button type="button" class="btn-sec-read ${isRead ? "is-read" : ""}" data-toggle-sec-read="${escapeHtml(s.id)}">
+                ${ICONS.check}
+                <span>${isRead ? "Seção lida" : "Marcar como lida"}</span>
+              </button>
+            </div>
+
+            ${
+              s.easy_explanation
+                ? `<div class="easy-callout" data-hl-scope>
+                     <div class="easy-callout-title">${ICONS.lightbulb}<span>Em linguagem simples (Explicação facilitadora)</span></div>
+                     <div class="easy-callout-body">${renderMarkdown(s.easy_explanation).replace(/^<p>|<\/p>$/g, "")}</div>
+                   </div>`
+                : ""
+            }
+
+            <div class="prose" data-hl-scope>${renderMarkdown(s.body_md)}</div>
+
             ${
               s.fundatec_trap
-                ? `<div class="trap-callout">
+                ? `<div class="trap-callout" data-hl-scope>
                      <div class="trap-callout-title">${ICONS.alert}<span>Pegadinha clássica da FUNDATEC</span></div>
                      <div>${renderMarkdown(s.fundatec_trap)}</div>
                    </div>`
                 : ""
             }
-          </section>`
-          )
+
+            ${
+              s.check_question && s.check_question.prompt
+                ? `<div class="check-card">
+                     <div class="check-card-head">
+                       <span class="check-card-label">${ICONS.sparkles}<span>Valide seu entendimento (Teste rápido de 10s)</span></span>
+                       <button type="button" class="btn btn-sm" data-toggle-check="${escapeHtml(s.id)}">Ver resposta explicada</button>
+                     </div>
+                     <div class="check-prompt">${renderMarkdown(s.check_question.prompt).replace(/^<p>|<\/p>$/g, "")}</div>
+                     <div id="chk-ans-${escapeHtml(s.id)}" class="check-answer hidden">
+                       ${renderMarkdown(s.check_question.answer).replace(/^<p>|<\/p>$/g, "")}
+                     </div>
+                   </div>`
+                : ""
+            }
+          </section>`;
+          })
           .join("")}
 
         <section class="review-box" aria-label="Resumo rápido de véspera">
@@ -1071,13 +1254,55 @@ function renderApostilaFullReader(container) {
         </section>
       </article>
 
-      <!-- Sumário Lateral Compacto -->
-      <aside class="reader-aside-toc" aria-label="Navegação interna da apostila">
+      <!-- Sumário Lateral + Marca-Textos + Validação -->
+      <aside class="reader-aside-toc" aria-label="Navegação interna e marca-textos da apostila">
         <div class="toc-panel">
-          <div class="toc-panel-title">Neste módulo</div>
+          <div class="toc-panel-title">Neste módulo (${readCount}/${detail.sections.length})</div>
           ${detail.sections
-            .map((s) => `<a class="toc-link" href="#sec-${escapeHtml(s.id)}">${escapeHtml(s.heading)}</a>`)
+            .map(
+              (s) => `
+            <a class="toc-link" href="#sec-${escapeHtml(s.id)}">
+              <span class="toc-link-row">
+                <span class="toc-read-dot ${readSet.has(s.id) ? "done" : ""}"></span>
+                <span>${escapeHtml(s.heading)}</span>
+              </span>
+            </a>`
+            )
             .join("")}
+        </div>
+
+        <div class="toc-panel">
+          <div class="toc-panel-title">Meus Marca-Textos (${highlights.length})</div>
+          ${
+            highlights.length === 0
+              ? `<p style="font-size:0.82rem;color:var(--text-muted);line-height:1.5;">Selecione qualquer frase da apostila para grifar em amarelo, verde, azul ou rosa. Suas marcações ficam salvas na nuvem.</p>`
+              : `<div class="hl-sidebar-list">
+                   ${highlights
+                     .map(
+                       (hl) => `
+                     <div class="hl-sidebar-item">
+                       <span class="hl-item-dot ${escapeHtml(hl.color)}"></span>
+                       <button type="button" class="hl-jump-btn" data-jump-hl="${hl.id}" title="Ir para este destaque">“${escapeHtml(hl.quote.length > 96 ? hl.quote.slice(0, 96) + "…" : hl.quote)}”</button>
+                       <button type="button" class="hl-del-mini" data-del-hl="${hl.id}" aria-label="Remover marcação">${ICONS.trash}</button>
+                     </div>`
+                     )
+                     .join("")}
+                 </div>`
+          }
+        </div>
+
+        <div class="toc-panel">
+          <div class="toc-panel-title">Como estou neste módulo</div>
+          <div class="mastery-meter-row">
+            <span>Aproveitamento</span>
+            <span class="mastery-meter-big">${mStats.answered > 0 ? `${mStats.accuracy_pct}%` : "—"}</span>
+          </div>
+          <div style="font-size:0.81rem;color:var(--text-secondary);">
+            ${mStats.correct} acertos · ${mStats.wrong} erros · ${Math.max(0, mStats.total - mStats.answered)} pendentes
+          </div>
+          <button type="button" id="btnSidePracticeMod" class="btn btn-primary btn-sm" style="width:100%;margin-top:4px;">
+            <span>${mStats.wrong > 0 ? `Revisar ${mStats.wrong} erro(s) do módulo` : `Testar com ${detail.questions_count} questões`}</span>
+          </button>
         </div>
 
         <div class="toc-panel">
@@ -1095,8 +1320,120 @@ function renderApostilaFullReader(container) {
     </div>
   `;
 
+  // Aplica marca-textos salvos inline sobre o artigo renderizado
+  const articleEl = document.getElementById("readerArticleMain");
+  applyHighlightsToArticle(articleEl, highlights);
+
+  // Seleção de texto -> barra flutuante de marca-texto
+  const handleSelection = () => {
+    const sel = window.getSelection();
+    const ctx = extractSelectionContext(sel, articleEl);
+    if (!ctx) {
+      document.getElementById("hlToolbar")?.classList.add("hidden");
+      state.pendingHighlight = null;
+      return;
+    }
+    document.getElementById("hlEditPopover")?.classList.add("hidden");
+    state.editingHighlightId = null;
+    state.pendingHighlight = ctx;
+    positionFloatingBar(document.getElementById("hlToolbar"), ctx.rect);
+  };
+  articleEl?.addEventListener("mouseup", () => setTimeout(handleSelection, 10));
+  articleEl?.addEventListener("touchend", () => setTimeout(handleSelection, 40));
+
+  // Clique em marcação já existente -> popover para trocar cor ou remover
+  articleEl?.addEventListener("click", (e) => {
+    const mark = e.target.closest("mark.hl-mark");
+    if (!mark) {
+      document.getElementById("hlEditPopover")?.classList.add("hidden");
+      state.editingHighlightId = null;
+      return;
+    }
+    e.stopPropagation();
+    const hlId = Number(mark.dataset.hlId);
+    if (!hlId) return;
+    document.getElementById("hlToolbar")?.classList.add("hidden");
+    state.pendingHighlight = null;
+    state.editingHighlightId = hlId;
+    positionFloatingBar(document.getElementById("hlEditPopover"), mark.getBoundingClientRect());
+  });
+
+  // Botões "Marcar como lida" por seção
+  container.querySelectorAll("[data-toggle-sec-read]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const secId = btn.dataset.toggleSecRead;
+      const curSet = new Set(detail.read_sections || []);
+      if (curSet.has(secId)) curSet.delete(secId);
+      else curSet.add(secId);
+      const nextList = Array.from(curSet);
+      let nextStatus = detail.status || "pending";
+      if (nextList.length === detail.sections.length && nextStatus !== "reviewed") nextStatus = "completed";
+      else if (nextList.length > 0 && nextStatus === "pending") nextStatus = "in_progress";
+
+      const res = await dataClient.updateModuleProgress(detail.id, {
+        status: nextStatus,
+        read_sections: nextList,
+      });
+      detail.read_sections = res.progress.read_sections || nextList;
+      detail.status = res.progress.status || nextStatus;
+      const sumItem = state.bootstrap.modules.find((m) => m.id === detail.id);
+      if (sumItem) {
+        sumItem.status = detail.status;
+        sumItem.read_sections_count = detail.read_sections.length;
+      }
+      state.bootstrap.analytics = res.analytics;
+      syncChrome();
+      renderView();
+    });
+  });
+
+  // Mini-checagem de 10s (revelar resposta)
+  container.querySelectorAll("[data-toggle-check]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.toggleCheck;
+      const ans = document.getElementById(`chk-ans-${id}`);
+      if (!ans) return;
+      const isHidden = ans.classList.toggle("hidden");
+      btn.textContent = isHidden ? "Ver resposta explicada" : "Ocultar resposta";
+    });
+  });
+
+  // Saltar para destaque ou excluir na barra lateral
+  container.querySelectorAll("[data-jump-hl]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const hlId = btn.dataset.jumpHl;
+      const mark = articleEl?.querySelector(`mark.hl-mark[data-hl-id="${hlId}"]`);
+      if (mark) {
+        mark.scrollIntoView({ behavior: "smooth", block: "center" });
+        mark.classList.add("hl-pulse");
+        setTimeout(() => mark.classList.remove("hl-pulse"), 1500);
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-del-hl]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const hlId = Number(btn.dataset.delHl);
+      await dataClient.deleteHighlight(hlId);
+      detail.highlights = (detail.highlights || []).filter((x) => x.id !== hlId);
+      showToast("Marcação removida.");
+      renderView();
+    });
+  });
+
+  document.getElementById("btnSidePracticeMod")?.addEventListener("click", async () => {
+    state.qbank.discipline = detail.discipline;
+    state.qbank.moduleId = detail.id;
+    state.qbank.status = mStats.wrong > 0 ? "wrong" : "all";
+    state.qbank.difficulty = "all";
+    state.qbank.searchQuery = "";
+    state.qbank.items = [];
+    await navigateTo("questoes");
+  });
+
   document.getElementById("btnBackToCatalog")?.addEventListener("click", () => {
     cleanupSectionObserver();
+    hideHighlightBars();
     state.reader.mode = "catalog";
     syncChrome();
     window.scrollTo({ top: 0, behavior: "instant" });
@@ -1139,7 +1476,7 @@ function renderApostilaFullReader(container) {
     const res = await dataClient.updateModuleProgress(detail.id, { status: detail.status || "in_progress", notes });
     detail.notes = notes;
     state.bootstrap.analytics = res.analytics;
-    showToast("Anotações salvas.");
+    showToast("Anotações salvas na nuvem.");
   });
 
   document.getElementById("btnStartTimerMod")?.addEventListener("click", () => {
@@ -1977,7 +2314,338 @@ function openManualModal() {
 
 function closeManualModal() { document.getElementById("manualModal").classList.add("hidden"); }
 
+async function openAccountModal() {
+  const isAdmin = state.user?.role === "admin";
+  state.accountTab = isAdmin ? "users" : "password";
+  document.getElementById("tabBtnUsers").classList.toggle("hidden", !isAdmin);
+  document.getElementById("accountModal").classList.remove("hidden");
+  if (isAdmin) {
+    try {
+      state.adminUsers = await dataClient.listAdminUsers();
+    } catch (err) {
+      showToast(`Erro ao carregar usuários: ${err.message}`);
+    }
+  }
+  renderAccountModalBody();
+}
+
+function closeAccountModal() {
+  document.getElementById("accountModal").classList.add("hidden");
+}
+
+function renderAccountModalBody() {
+  const isAdmin = state.user?.role === "admin";
+  document.querySelectorAll("[data-account-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.accountTab === state.accountTab);
+  });
+
+  const body = document.getElementById("accountModalBody");
+  if (!body) return;
+
+  if (state.accountTab === "users" && isAdmin) {
+    body.innerHTML = `
+      <form id="adminCreateUserForm" style="display:flex;flex-direction:column;gap:12px;padding-bottom:16px;border-bottom:1px solid var(--border);">
+        <div style="font-size:0.94rem;font-weight:800;">Liberar acesso para novo usuário</div>
+        <div class="admin-create-grid">
+          <div class="field-group">
+            <label class="field-label" for="newUserName">Nome completo</label>
+            <input id="newUserName" type="text" class="field-input" placeholder="Ex: João Silva" required />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="newUserUsername">Usuário de login</label>
+            <input id="newUserUsername" type="text" class="field-input" placeholder="Ex: joao.silva" required />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="newUserPassword">Senha inicial (mín. 6)</label>
+            <input id="newUserPassword" type="password" class="field-input" placeholder="Mínimo 6 caracteres" required />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="newUserRole">Perfil</label>
+            <select id="newUserRole" class="field-select">
+              <option value="student">Estudante (acesso individual)</option>
+              <option value="admin">Administrador</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;">
+          <button type="submit" class="btn btn-primary btn-sm">${ICONS.plus}<span>Criar usuário</span></button>
+        </div>
+      </form>
+
+      <div style="margin-top:14px;">
+        <div style="font-size:0.94rem;font-weight:800;margin-bottom:8px;">Usuários cadastrados (${state.adminUsers.length})</div>
+        <div class="users-list">
+          ${state.adminUsers
+            .map((u) => {
+              const isSelf = u.id === state.user?.id;
+              return `
+                <div class="user-row">
+                  <div class="user-row-meta">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <strong>${escapeHtml(u.display_name)}</strong>
+                      <span class="mono" style="font-size:0.8rem;color:var(--text-muted);">@${escapeHtml(u.username)}</span>
+                      <span class="tag ${u.role === "admin" ? "tag-ti" : "tag-neutral"}">${u.role === "admin" ? "Admin" : "Estudante"}</span>
+                      ${!u.is_active ? `<span class="tag tag-danger">Bloqueado</span>` : ""}
+                    </div>
+                    <span style="font-size:0.8rem;color:var(--text-secondary);">
+                      ${formatMinutesHuman(u.study_minutes)} estudados · ${u.completed_modules}/18 apostilas · ${u.answered_questions} questões
+                    </span>
+                  </div>
+                  <div class="user-row-actions">
+                    <button type="button" class="btn btn-sm" data-reset-user-pwd="${u.id}">Redefinir senha</button>
+                    ${
+                      !isSelf
+                        ? `<button type="button" class="btn btn-sm" data-toggle-user-active="${u.id}" data-active="${u.is_active ? "1" : "0"}">${u.is_active ? "Bloquear" : "Reativar"}</button>
+                           <button type="button" class="btn btn-ghost btn-sm btn-icon" data-del-user="${u.id}" aria-label="Excluir usuário">${ICONS.trash}</button>`
+                        : ""
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `;
+
+    document.getElementById("adminCreateUserForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await dataClient.createAdminUser({
+          display_name: document.getElementById("newUserName").value.trim(),
+          username: document.getElementById("newUserUsername").value.trim(),
+          password: document.getElementById("newUserPassword").value,
+          role: document.getElementById("newUserRole").value,
+        });
+        state.adminUsers = await dataClient.listAdminUsers();
+        showToast("Novo usuário criado com sucesso!");
+        renderAccountModalBody();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    body.querySelectorAll("[data-reset-user-pwd]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uid = Number(btn.dataset.resetUserPwd);
+        const pwd = window.prompt("Digite a nova senha para este usuário (mínimo 6 caracteres):");
+        if (!pwd) return;
+        try {
+          await dataClient.updateAdminUser(uid, { password: pwd });
+          showToast("Senha redefinida.");
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+
+    body.querySelectorAll("[data-toggle-user-active]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uid = Number(btn.dataset.toggleUserActive);
+        const currentlyActive = btn.dataset.active === "1";
+        try {
+          await dataClient.updateAdminUser(uid, { is_active: !currentlyActive });
+          state.adminUsers = await dataClient.listAdminUsers();
+          showToast(currentlyActive ? "Acesso bloqueado." : "Acesso reativado.");
+          renderAccountModalBody();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+
+    body.querySelectorAll("[data-del-user]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uid = Number(btn.dataset.delUser);
+        if (!window.confirm("Excluir este usuário e todo o histórico dele permanentemente?")) return;
+        try {
+          await dataClient.deleteAdminUser(uid);
+          state.adminUsers = await dataClient.listAdminUsers();
+          showToast("Usuário removido.");
+          renderAccountModalBody();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+    return;
+  }
+
+  body.innerHTML = `
+    <form id="changeOwnPwdForm" style="display:flex;flex-direction:column;gap:12px;">
+      <div class="field-group">
+        <label class="field-label" for="ownCurPwd">Senha atual</label>
+        <input id="ownCurPwd" type="password" class="field-input" autocomplete="current-password" required />
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="ownNewPwd">Nova senha (mín. 6 caracteres)</label>
+        <input id="ownNewPwd" type="password" class="field-input" autocomplete="new-password" required />
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="ownConfirmPwd">Confirmar nova senha</label>
+        <input id="ownConfirmPwd" type="password" class="field-input" autocomplete="new-password" required />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+        <button type="submit" class="btn btn-primary">Atualizar minha senha</button>
+      </div>
+    </form>
+  `;
+
+  document.getElementById("changeOwnPwdForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const cur = document.getElementById("ownCurPwd").value;
+    const nw = document.getElementById("ownNewPwd").value;
+    const cf = document.getElementById("ownConfirmPwd").value;
+    if (nw !== cf) {
+      showToast("A confirmação da nova senha não confere.");
+      return;
+    }
+    try {
+      await dataClient.changePassword(cur, nw);
+      showToast("Sua senha foi atualizada com segurança!");
+      closeAccountModal();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
 function bindGlobalEvents() {
+  setUnauthorizedHandler(() => {
+    if (state.user) showToast("Sua sessão expirou. Faça login novamente.");
+    showLoginScreen();
+  });
+
+  // Login Form & Theme Toggle
+  document.getElementById("btnLoginTheme")?.addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+    const next = cur === "dark" ? "light" : "dark";
+    localStorage.setItem("iffar_login_theme", next);
+    applyTheme(next);
+  });
+
+  document.getElementById("btnToggleLoginPwd")?.addEventListener("click", () => {
+    const inp = document.getElementById("loginPassword");
+    if (!inp) return;
+    inp.type = inp.type === "password" ? "text" : "password";
+  });
+
+  document.getElementById("loginForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const username = document.getElementById("loginUsername").value.trim();
+    const password = document.getElementById("loginPassword").value;
+    const errBox = document.getElementById("loginError");
+    const submitBtn = document.getElementById("btnLoginSubmit");
+
+    if (!username || !password) {
+      errBox.textContent = "Informe seu usuário e senha.";
+      errBox.classList.remove("hidden");
+      return;
+    }
+
+    errBox.classList.add("hidden");
+    submitBtn.disabled = true;
+    submitBtn.querySelector("span").textContent = "Entrando...";
+    try {
+      const res = await dataClient.login(username, password);
+      state.user = res.user;
+      showAppShell();
+      await loadBootstrap();
+    } catch (err) {
+      errBox.textContent = err.message || "Usuário ou senha inválidos.";
+      errBox.classList.remove("hidden");
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.querySelector("span").textContent = "Entrar na plataforma";
+    }
+  });
+
+  document.getElementById("btnLogout")?.addEventListener("click", async () => {
+    try {
+      await dataClient.logout();
+    } catch (_) {}
+    showLoginScreen();
+    showToast("Você saiu da conta.");
+  });
+
+  document.getElementById("btnOpenAccountModal")?.addEventListener("click", openAccountModal);
+  document.getElementById("btnCloseAccountModal")?.addEventListener("click", closeAccountModal);
+  document.querySelectorAll("[data-account-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.accountTab = btn.dataset.accountTab;
+      renderAccountModalBody();
+    });
+  });
+
+  // Marca-texto flutuante: criar destaque
+  document.querySelectorAll("[data-hl-color]").forEach((btn) => {
+    btn.addEventListener("mousedown", (e) => e.preventDefault());
+    btn.addEventListener("click", async () => {
+      const ctx = state.pendingHighlight;
+      const detail = state.reader.moduleDetail;
+      if (!ctx || !detail) return;
+      const color = btn.dataset.hlColor;
+      try {
+        const res = await dataClient.createHighlight(detail.id, {
+          section_id: ctx.sectionId,
+          quote: ctx.quote,
+          prefix: ctx.prefix,
+          suffix: ctx.suffix,
+          color,
+        });
+        detail.highlights = [...(detail.highlights || []), res.highlight];
+        window.getSelection()?.removeAllRanges();
+        hideHighlightBars();
+        renderView();
+        showToast("Trecho destacado e salvo na nuvem.");
+      } catch (err) {
+        showToast(`Não foi possível marcar: ${err.message}`);
+      }
+    });
+  });
+
+  // Marca-texto existente: trocar cor ou remover
+  document.querySelectorAll("[data-hl-recolor]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const hlId = state.editingHighlightId;
+      const detail = state.reader.moduleDetail;
+      if (!hlId || !detail) return;
+      const color = btn.dataset.hlRecolor;
+      try {
+        const res = await dataClient.updateHighlight(hlId, { color });
+        detail.highlights = (detail.highlights || []).map((x) => (x.id === hlId ? res.highlight : x));
+        hideHighlightBars();
+        renderView();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  });
+
+  document.getElementById("btnRemoveHlPop")?.addEventListener("click", async () => {
+    const hlId = state.editingHighlightId;
+    const detail = state.reader.moduleDetail;
+    if (!hlId || !detail) return;
+    try {
+      await dataClient.deleteHighlight(hlId);
+      detail.highlights = (detail.highlights || []).filter((x) => x.id !== hlId);
+      hideHighlightBars();
+      renderView();
+      showToast("Marcação removida.");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  document.addEventListener("mousedown", (e) => {
+    const tb = document.getElementById("hlToolbar");
+    const ep = document.getElementById("hlEditPopover");
+    if (tb && !tb.contains(e.target) && ep && !ep.contains(e.target) && !e.target.closest("mark.hl-mark")) {
+      ep.classList.add("hidden");
+      state.editingHighlightId = null;
+    }
+  });
+
   document.querySelectorAll(".nav-btn").forEach((btn) => {
     btn.addEventListener("click", () => navigateTo(btn.dataset.view));
   });
@@ -2045,6 +2713,8 @@ function bindGlobalEvents() {
       closeMobileDrawer();
       closeGoalModal();
       closeManualModal();
+      closeAccountModal();
+      hideHighlightBars();
       return;
     }
 
@@ -2080,4 +2750,4 @@ function bindGlobalEvents() {
 
 restoreTimerDraft();
 bindGlobalEvents();
-loadBootstrap();
+initAuthAndBoot();

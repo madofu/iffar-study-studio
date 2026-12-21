@@ -145,6 +145,22 @@
   --code-inline-bg: #e2e8f0;
   --code-inline-fg: #0f172a;
 
+  --primary-soft: rgba(4, 120, 87, 0.12);
+
+  /* Marca-Texto (4 cores de alta legibilidade — Light Mode) */
+  --hl-yellow-bg: #fef08a;
+  --hl-yellow-fg: #422006;
+  --hl-yellow-dot: #eab308;
+  --hl-green-bg: #bbf7d0;
+  --hl-green-fg: #052e16;
+  --hl-green-dot: #16a34a;
+  --hl-blue-bg: #bfdbfe;
+  --hl-blue-fg: #172554;
+  --hl-blue-dot: #2563eb;
+  --hl-pink-bg: #fecdd3;
+  --hl-pink-fg: #4c0519;
+  --hl-pink-dot: #e11d48;
+
   --focus-ring: rgba(5, 150, 105, 0.35);
   --selection-bg: rgba(5, 150, 105, 0.2);
   --backdrop: rgba(15, 23, 42, 0.5);
@@ -176,7 +192,7 @@
   --border-strong: #364b6e;
 
   --primary: #10b981;
-  --primary-hover: #059669;
+  --primary-hover: #34d399;
   --primary-tint: rgba(16, 185, 129, 0.15);
   --primary-border: rgba(16, 185, 129, 0.34);
   --primary-fg: #6ee7b7;
@@ -226,6 +242,22 @@
   --code-fg: #e2e8f0;
   --code-inline-bg: #1f2f4d;
   --code-inline-fg: #f1f5f9;
+
+  --primary-soft: rgba(16, 185, 129, 0.16);
+
+  /* Marca-Texto (4 cores de alta legibilidade — Dark Mode) */
+  --hl-yellow-bg: rgba(234, 179, 8, 0.28);
+  --hl-yellow-fg: #fef9c3;
+  --hl-yellow-dot: #facc15;
+  --hl-green-bg: rgba(34, 197, 94, 0.26);
+  --hl-green-fg: #dcfce7;
+  --hl-green-dot: #4ade80;
+  --hl-blue-bg: rgba(59, 130, 246, 0.30);
+  --hl-blue-fg: #dbeafe;
+  --hl-blue-dot: #60a5fa;
+  --hl-pink-bg: rgba(244, 63, 94, 0.28);
+  --hl-pink-fg: #ffe4e6;
+  --hl-pink-dot: #fb7185;
 
   --focus-ring: rgba(16, 185, 129, 0.45);
   --selection-bg: rgba(16, 185, 129, 0.28);

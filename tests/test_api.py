@@ -1,4 +1,4 @@
-"""Testes automatizados da API, conteúdo programático, banco SQLite e regras oficiais do edital."""
+"""Testes automatizados da API multiusuário, autenticação, marca-texto, banco e regras oficiais do edital."""
 
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ class TestIFFarStudyOS(unittest.TestCase):
         db._INITIALIZED_TARGETS.clear()
         db.init_db(db.DB_PATH)
         cls.client = TestClient(app)
+        login_res = cls.client.post("/api/auth/login", json={"username": "matheus", "password": "Iffar@2026"})
+        assert login_res.status_code == 200, login_res.text
 
     @classmethod
     def tearDownClass(cls):
@@ -40,6 +42,44 @@ class TestIFFarStudyOS(unittest.TestCase):
             if v:
                 os.environ[k] = v
         cls._tmp.cleanup()
+
+    def test_auth_protection_and_multiuser_isolation(self):
+        anon = TestClient(app)
+        self.assertEqual(anon.get("/api/bootstrap").status_code, 401)
+        self.assertEqual(anon.get("/api/auth/me").json()["authenticated"], False)
+
+        # Admin cria um segundo usuário convidado
+        created = self.client.post(
+            "/api/admin/users",
+            json={
+                "username": "convidado",
+                "display_name": "Convidado Teste",
+                "password": "SenhaUser123",
+                "role": "student",
+            },
+        )
+        self.assertEqual(created.status_code, 200)
+        uid2 = created.json()["user"]["id"]
+
+        # Novo usuário faz login e não pode acessar rotas admin (403)
+        guest = TestClient(app)
+        g_login = guest.post("/api/auth/login", json={"username": "convidado", "password": "SenhaUser123"})
+        self.assertEqual(g_login.status_code, 200)
+        self.assertEqual(guest.get("/api/admin/users").status_code, 403)
+
+        # Dados são isolados por usuário
+        guest.post(
+            "/api/sessions",
+            json={"discipline": "portugues", "module_id": "pt-01", "duration_seconds": 1800, "mode": "livre"},
+        )
+        g_boot = guest.get("/api/bootstrap").json()
+        a_boot = self.client.get("/api/bootstrap").json()
+        self.assertGreaterEqual(g_boot["analytics"]["today_minutes"], 30.0)
+        self.assertEqual(a_boot["analytics"]["today_minutes"], 0.0)
+
+        # Admin limpa usuário de teste
+        del_u = self.client.delete(f"/api/admin/users/{uid2}")
+        self.assertEqual(del_u.status_code, 200)
 
     def test_content_integrity_18_modules_and_150_questions(self):
         self.assertEqual(len(ALL_MODULES), 18)
@@ -72,7 +112,6 @@ class TestIFFarStudyOS(unittest.TestCase):
         self.assertEqual(body["analytics"]["daily_goal_minutes"], 120)
         self.assertEqual(len(body["modules"]), 18)
 
-        # Registrar sessão de 45 min
         s_res = self.client.post(
             "/api/sessions",
             json={"discipline": "ti", "module_id": "ti-01", "duration_seconds": 2700, "mode": "pomodoro50"},
@@ -81,22 +120,47 @@ class TestIFFarStudyOS(unittest.TestCase):
         sid = s_res.json()["session"]["id"]
         self.assertGreaterEqual(s_res.json()["analytics"]["today_minutes"], 45.0)
 
-        # Remover sessão
         del_res = self.client.delete(f"/api/sessions/{sid}")
         self.assertEqual(del_res.status_code, 200)
         self.assertTrue(del_res.json()["deleted"])
 
-    def test_module_detail_and_progress(self):
+    def test_module_detail_progress_and_highlights(self):
         r = self.client.get("/api/modules/ti-01")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["id"], "ti-01")
 
         upd = self.client.put(
             "/api/modules/ti-01/progress",
-            json={"status": "completed", "notes": "Revisar match/case e MRO"},
+            json={"status": "completed", "notes": "Revisar match/case e MRO", "read_sections": ["ti-01-s1"]},
         )
         self.assertEqual(upd.status_code, 200)
         self.assertEqual(upd.json()["progress"]["status"], "completed")
+        self.assertEqual(upd.json()["progress"]["read_sections"], ["ti-01-s1"])
+
+        # Criar, alterar cor e excluir marca-texto
+        hl = self.client.post(
+            "/api/modules/ti-01/highlights",
+            json={
+                "section_id": "ti-01-s1",
+                "quote": "tipagem dinâmica e forte",
+                "prefix": "linguagem de ",
+                "suffix": ": o tipo",
+                "color": "yellow",
+            },
+        )
+        self.assertEqual(hl.status_code, 200)
+        hl_id = hl.json()["highlight"]["id"]
+
+        patched = self.client.patch(f"/api/highlights/{hl_id}", json={"color": "green"})
+        self.assertEqual(patched.status_code, 200)
+        self.assertEqual(patched.json()["highlight"]["color"], "green")
+
+        detail = self.client.get("/api/modules/ti-01").json()
+        self.assertEqual(len(detail["highlights"]), 1)
+        self.assertEqual(detail["highlights"][0]["color"], "green")
+
+        removed = self.client.delete(f"/api/highlights/{hl_id}")
+        self.assertEqual(removed.status_code, 200)
 
     def test_question_answering_and_official_simulado_scoring(self):
         q = ALL_QUESTIONS[0]
@@ -107,7 +171,6 @@ class TestIFFarStudyOS(unittest.TestCase):
         self.assertEqual(ans.status_code, 200)
         self.assertTrue(ans.json()["is_correct"])
 
-        # Gerar Simulado Oficial de 50 questões (25 TI + 15 Leg + 10 PT)
         gen = self.client.post("/api/simulado/generate", json={"kind": "completo"})
         self.assertEqual(gen.status_code, 200)
         sim_q = gen.json()["questions"]
@@ -116,7 +179,6 @@ class TestIFFarStudyOS(unittest.TestCase):
         self.assertEqual(sum(1 for x in sim_q if x["discipline"] == "legislacao"), 15)
         self.assertEqual(sum(1 for x in sim_q if x["discipline"] == "portugues"), 10)
 
-        # Submeter todas corretas -> deve dar exatamente 100.0 pts e approved=True
         from data.content import QUESTIONS_BY_ID
         perfect_answers = {x["id"]: QUESTIONS_BY_ID[x["id"]]["answer"] for x in sim_q}
         sub = self.client.post(

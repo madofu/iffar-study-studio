@@ -8,6 +8,11 @@ const LS_KEY = "iffar_study_studio_state_v1";
 
 let _mode = null; // "api" | "static"
 let _bundle = null;
+let _onUnauthorized = null;
+
+export function setUnauthorizedHandler(fn) {
+  _onUnauthorized = fn;
+}
 
 function todayIso() {
   const now = new Date();
@@ -78,16 +83,22 @@ async function ensureMode() {
 
 async function rawApi(url, options = {}) {
   const res = await fetch(url, {
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
   });
+  if (res.status === 401 && !url.includes("/api/auth/login") && typeof _onUnauthorized === "function") {
+    _onUnauthorized();
+  }
   if (!res.ok) {
     let detail = `Erro ${res.status}`;
     try {
       const errJson = await res.json();
       if (errJson.detail) detail = errJson.detail;
     } catch (_) {}
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
@@ -224,6 +235,82 @@ function pickBalanced(pool, count, latest, prioritizeUnanswered) {
 /* -------------------- API Pública Unificada -------------------- */
 
 export const dataClient = {
+  async getAuthMe() {
+    if ((await ensureMode()) === "api") return rawApi("/api/auth/me");
+    return { authenticated: true, user: { id: 1, username: "local", display_name: "Estudante Local", role: "admin" } };
+  },
+
+  async login(username, password) {
+    if ((await ensureMode()) === "api") {
+      return rawApi("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) });
+    }
+    return { authenticated: true, user: { id: 1, username: username || "local", display_name: "Estudante Local", role: "admin" } };
+  },
+
+  async logout() {
+    if ((await ensureMode()) === "api") {
+      return rawApi("/api/auth/logout", { method: "POST" });
+    }
+    return { authenticated: false };
+  },
+
+  async changePassword(currentPassword, newPassword) {
+    return rawApi("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    });
+  },
+
+  async listAdminUsers() {
+    return rawApi("/api/admin/users");
+  },
+
+  async createAdminUser(payload) {
+    return rawApi("/api/admin/users", { method: "POST", body: JSON.stringify(payload) });
+  },
+
+  async updateAdminUser(userId, payload) {
+    return rawApi(`/api/admin/users/${userId}`, { method: "PATCH", body: JSON.stringify(payload) });
+  },
+
+  async deleteAdminUser(userId) {
+    return rawApi(`/api/admin/users/${userId}`, { method: "DELETE" });
+  },
+
+  async createHighlight(moduleId, payload) {
+    if ((await ensureMode()) === "api") {
+      return rawApi(`/api/modules/${moduleId}/highlights`, { method: "POST", body: JSON.stringify(payload) });
+    }
+    const st = readLocalState();
+    st.highlights = st.highlights || [];
+    const hl = { id: st.next_id++, module_id: moduleId, ...payload, created_at: nowIso() };
+    st.highlights.push(hl);
+    writeLocalState(st);
+    return { highlight: hl };
+  },
+
+  async updateHighlight(highlightId, payload) {
+    if ((await ensureMode()) === "api") {
+      return rawApi(`/api/highlights/${highlightId}`, { method: "PATCH", body: JSON.stringify(payload) });
+    }
+    const st = readLocalState();
+    st.highlights = st.highlights || [];
+    const hl = st.highlights.find((x) => x.id === highlightId);
+    if (hl) Object.assign(hl, payload);
+    writeLocalState(st);
+    return { highlight: hl };
+  },
+
+  async deleteHighlight(highlightId) {
+    if ((await ensureMode()) === "api") {
+      return rawApi(`/api/highlights/${highlightId}`, { method: "DELETE" });
+    }
+    const st = readLocalState();
+    st.highlights = (st.highlights || []).filter((x) => x.id !== highlightId);
+    writeLocalState(st);
+    return { deleted: true };
+  },
+
   async getBootstrap() {
     if ((await ensureMode()) === "api") return rawApi("/api/bootstrap");
     const st = readLocalState();

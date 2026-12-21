@@ -66,6 +66,7 @@ APOSTILAS_LEGISLACAO = [
 - **Sigilo de comunicações (inc. XII):** É inviolável o sigilo da correspondência e das comunicações telegráficas, de dados e das comunicações telefônicas, salvo, no **último caso** (comunicações telefônicas), por ordem judicial, para fins de **investigação criminal ou instrução processual penal**.
 - **Liberdade de reunião (inc. XVI):** Todos podem reunir-se pacificamente, sem armas, em locais abertos ao público, **independentemente de autorização**, desde que não frustrem outra reunião anteriormente convocada para o mesmo local, sendo apenas exigido **prévio aviso** à autoridade competente.
 - **Associações (incs. XVII a XXI):** Plena liberdade para fins lícitos, vedada a de caráter paramilitar; criação independe de autorização; dissolução compulsória exige **decisão judicial transitada em julgado**, enquanto a suspensão das atividades exige **decisão judicial** (não precisa de trânsito em julgado!).
+- **Informação, Petição, Processo e Dados Pessoais (incs. XXXIII, XXXIV, LV, LXXVIII e LXXIX):** Todos têm direito a receber informações de órgãos públicos (salvo sigilo imprescindível à segurança da sociedade/Estado); direito de petição e certidões **independentemente do pagamento de taxas**; garantidos o **contraditório e a ampla defesa** em processo judicial ou administrativo e a **razoável duração do processo**; e assegurado o direito fundamental à **proteção dos dados pessoais, inclusive nos meios digitais** (inc. LXXIX — **EC nº 115/2022**, muito relevante para cargos de TI!).
 - **Regime de Crimes Especiais (incs. XLII a XLIV):**
   - **Inafiançáveis e IMPRESCRITÍVEIS:** **Ra**cismo (XLII) e **Ação** de grupos armados contra a ordem constitucional e o Estado Democrático (XLIV) — mnemônico **RAÇÃO**.
   - **Inafiançáveis e INSUSCETÍVEIS de graça ou anistia:** **3TH** — **T**ortura, **T**ráfico ilícito de entorpecentes, **T**errorismo e crimes **H**ediondos (XLIII).
@@ -262,7 +263,7 @@ APOSTILAS_LEGISLACAO = [
   - **Gratificações e Adicionais** (retribuição por função, gratificação natalina, insalubridade/periculosidade/penosidade, serviço extraordinário +50%, adicional noturno +25% entre 22h e 5h com hora de 52min30s, adicional de férias +1/3): incorporam-se nos casos e condições indicados em lei (§ 2º).
 - **Férias (art. 77):** 30 dias anuais, acumuláveis até o máximo de **2 períodos** no caso de necessidade do serviço; para o primeiro período aquisitivo exigem-se **12 meses** de exercício; podem ser parceladas em até **3 etapas** (desde que requeridas pelo servidor e no interesse da Administração).
 - **Licenças (art. 81):**
-  1. Por motivo de **doença em pessoa da família** (cônjuge/companheiro, pais, filhos, padrasto/madrasta, enteado ou dependente que viva às suas expensas);
+  1. Por motivo de **doença em pessoa da família** (cônjuge/companheiro, pais, filhos, padrasto/madrasta, enteado ou dependente que viva às suas expensas — até **60 dias** com remuneração + até **90 dias** sem remuneração a cada 12 meses, art. 83, § 2º);
   2. Por motivo de **afastamento do cônjuge ou companheiro** (prazo indeterminado e **sem remuneração** — art. 84, § 1º);
   3. Para o **serviço militar**;
   4. Para **atividade política**;
@@ -271,7 +272,7 @@ APOSTILAS_LEGISLACAO = [
   7. Para desempenho de **mandato classista** (sem remuneração).
 - **Concessões — Ausências sem Prejuízo (art. 97):**
   - **1 dia:** para doação de sangue;
-  - **Período comprovadamente necessário** (limitado a **2 dias** conforme redação original/usual de provas): alistamento ou recadastramento eleitoral;
+  - **Período comprovadamente necessário** (limitado, em qualquer caso, a **2 dias** — art. 97, II, redação da Lei nº 12.998/2014): alistamento ou recadastramento eleitoral;
   - **8 dias consecutivos:** em razão de **casamento** (gala) ou **falecimento** (nojo) do cônjuge, companheiro, pais, madrasta ou padrasto, filhos, enteados, menor sob guarda ou tutela e irmãos.""",
                 "fundatec_trap": "Não confunda: (1) na REMOÇÃO desloca-se o SERVIDOR no mesmo quadro; na REDISTRIBUIÇÃO desloca-se o CARGO para outro órgão/entidade do mesmo Poder! (2) Indenizações NUNCA se incorporam ao vencimento; (3) Durante o estágio probatório NÃO pode ser concedida licença para capacitação, para interesses particulares nem para mandato classista (art. 20, § 4º).",
             },
@@ -295,7 +296,7 @@ Saber quais incisos do art. 117 levam à **advertência** e quais levam diretame
 |---|---|---|
 | **Incs. I a VIII e XIX** | Ausentar-se do serviço durante o expediente sem prévia autorização; retirar documento/objeto sem anuência; recusar fé a documentos públicos; opor resistência injustificada; promover manifestação de apreço/desapreço na repartição; cometer a pessoa estranha o desempenho de atribuição; coagir subordinados a filiação partidária/sindical; manter sob chefia imediata cônjuge/companheiro/parente até **2º grau**; recusar-se a atualizar dados cadastrais quando solicitado (inc. XIX). | **Advertência** (ou Suspensão na reincidência). |
 | **Incs. IX a XVI** | Valer-se do cargo para lograr proveito pessoal ou de outrem; participar de gerência ou administração de sociedade privada *(exceto conselhos fiscais/adm. de estatais ou na qualidade de acionista/cotista/comanditário)*; atuar como procurador/intermediário junto a repartições públicas *(salvo benefícios previdenciários/assistenciais de parentes até 2º grau e cônjuge)*; receber propina/comissão/presente; aceitar comissão/emprego/pensão de Estado estrangeiro; praticar usura; proceder de forma desidiosa; utilizar pessoal ou recursos materiais da repartição em serviços particulares. | **DEMISSÃO** (art. 132, XIII). |
-| **Incs. XVII e XVIII** | Cometer a outro servidor atribuições estranhas ao cargo *(salvo emergência/transitórias)*; exercer atividades incompatíveis com o cargo/horário. | **Suspensão** (art. 130) — ou advertência/suspensão conforme gravidade. |
+| **Incs. XVII e XVIII** | Cometer a outro servidor atribuições estranhas ao cargo *(salvo emergência/transitórias)*; exercer atividades incompatíveis com o cargo/horário. | **Suspensão** (art. 130 — violação das demais proibições que não tipifiquem demissão). |
 
 ### Acumulação (Arts. 118 a 120) e Responsabilidades (Arts. 121 a 126)
 - **Acumulação:** Vedada salvo hipóteses constitucionais com compatibilidade de horários. O servidor vinculado ao regime da 8.112 que acumular licitamente 2 cargos efetivos, quando investido em **cargo de provimento em comissão**, ficará afastado de **ambos** os cargos efetivos, salvo se houver compatibilidade de horário e local com o exercício de um deles (art. 120).
@@ -459,7 +460,7 @@ São atribuições gerais dos cargos que integram o Plano de Carreira, **sem pre
 |---|---|---|
 | **Matriz de Vencimentos** | 4 níveis de capacitação × 16 padrões de vencimento. | Matriz unificada em **19 padrões de vencimento** por nível de classificação (A a E). |
 | **Progressão por Mérito** | Mudança de padrão a cada **18 meses** de efetivo exercício mediante avaliação de desempenho. | Mudança para o padrão imediatamente subsequente a cada **12 meses** de efetivo exercício mediante resultado fixado em programa de avaliação de desempenho (**art. 10-B, § 1º**). |
-| **Capacitação na Carreira** | Progressão por Capacitação Profissional (4 níveis, interstício de 18 meses). | Substituída pela **Aceleração da Progressão por Capacitação**, exigindo interstício de **5 anos (60 meses)** de efetivo exercício + carga horária mínima de capacitação compatível com o cargo. |
+| **Capacitação na Carreira** | Progressão por Capacitação Profissional (4 níveis, interstício de 18 meses). | Substituída pela **Aceleração da Progressão por Capacitação**, exigindo interstício de **5 anos (60 meses)** de efetivo exercício + carga horária mínima de capacitação compatível com o cargo (Anexo III-A: de 40h no Nível A até **150h no Nível E**). |
 | **Incentivo à Qualificação (IQ) — Vinculação à Área** | Exigia verificar se o curso tinha **relação direta ou indireta** com o ambiente organizacional (percentuais diferentes no art. 12). | **Art. 12-A (REGRA NOVA):** **Eliminada a exigência de relação direta ou indireta!** Qualquer diploma/certificado válido que exceda a escolaridade exigida para ingresso no cargo garante o percentual único da tabela. |
 
 ### Tabela Oficial Atualizada do Incentivo à Qualificação (Anexo IV / Art. 12-A)
@@ -574,7 +575,7 @@ São atribuições gerais dos cargos que integram o Plano de Carreira, **sem pre
 - **Inquérito Civil (art. 23, § 1º e § 2º):** A instauração de inquérito civil ou processo administrativo suspende o curso da prescrição por, no máximo, **180 dias corridos**; o inquérito civil deverá ser concluído em **365 dias corridos** (prorrogável uma única vez por igual período).
 - **Interrupção e Prescrição Intercorrente (art. 23, §§ 4º, 5º e 8º):**
   - *Texto literal da Lei nº 14.230/2021:* Interrompida a prescrição (ex.: ajuizamento da ação, publicação de sentença condenatória), o prazo recomeça a correr do dia da interrupção **pela metade** (**4 anos** — prescrição intercorrente).
-  - *Nota Jurisprudencial (STF — ADI 7.236):* O STF declarou inconstitucional a redução do prazo pela metade (4 anos) após os marcos interruptivos, determinando que o prazo volte a correr por inteiro (**8 anos**). **Na prova FUNDATEC:** leia atentamente se a questão pede *"segundo o texto expresso da Lei nº 8.429/1992"* (8 anos / 4 anos intercorrente) ou *"conforme entendimento do STF"*.
+  - *Nota Jurisprudencial (STF — ADI 7.236):* O STF declarou inconstitucional a redução do prazo pela metade (4 anos) após os marcos interruptivos, determinando que o prazo volte a correr por inteiro (**8 anos**), observado um **teto prescricional máximo de 20 anos**. **Na prova FUNDATEC:** leia atentamente se a questão pede *"segundo o texto expresso da Lei nº 8.429/1992"* (8 anos / 4 anos intercorrente) ou *"conforme entendimento do STF"*.
 - **Independência do ressarcimento (Tema 897 STF):** São **imprescritíveis** as ações de ressarcimento ao erário fundadas na prática de ato **doloso** tipificado na Lei de Improbidade Administrativa.
 
 ### Legitimidade Ativa e Acordo de Não Persecução Civil (Arts. 17 e 17-B)
