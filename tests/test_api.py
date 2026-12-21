@@ -1,0 +1,138 @@
+"""Testes automatizados da API, conteúdo programático, banco SQLite e regras oficiais do edital."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import database as db  # noqa: E402
+from app import app  # noqa: E402
+from data.content import ALL_MODULES, ALL_QUESTIONS, MODULES_BY_ID  # noqa: E402
+
+
+class TestIFFarStudyOS(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="iffar_test_db_")
+        cls._orig_db = db.DB_PATH
+        db.DB_PATH = Path(cls._tmp.name) / "test_study.db"
+        db.init_db(db.DB_PATH)
+        cls.client = TestClient(app)
+
+    @classmethod
+    def tearDownClass(cls):
+        db.DB_PATH = cls._orig_db
+        cls._tmp.cleanup()
+
+    def test_content_integrity_18_modules_and_150_questions(self):
+        self.assertEqual(len(ALL_MODULES), 18)
+        self.assertEqual(len(ALL_QUESTIONS), 150)
+
+        ti_q = [q for q in ALL_QUESTIONS if q["discipline"] == "ti"]
+        leg_q = [q for q in ALL_QUESTIONS if q["discipline"] == "legislacao"]
+        pt_q = [q for q in ALL_QUESTIONS if q["discipline"] == "portugues"]
+        self.assertEqual(len(ti_q), 75)
+        self.assertEqual(len(leg_q), 45)
+        self.assertEqual(len(pt_q), 30)
+
+        seen_q_ids = set()
+        for q in ALL_QUESTIONS:
+            self.assertNotIn(q["id"], seen_q_ids)
+            seen_q_ids.add(q["id"])
+            self.assertIn(q["module_id"], MODULES_BY_ID)
+            self.assertEqual(set(q["options"].keys()), {"A", "B", "C", "D"})
+            self.assertIn(q["answer"], {"A", "B", "C", "D"})
+            self.assertTrue(len(q["explanation"].strip()) > 20)
+
+        for m in ALL_MODULES:
+            self.assertGreaterEqual(len(m["sections"]), 3)
+            self.assertGreaterEqual(len(m["quick_review"]), 5)
+
+    def test_bootstrap_and_sessions_crud(self):
+        r = self.client.get("/api/bootstrap")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["analytics"]["daily_goal_minutes"], 120)
+        self.assertEqual(len(body["modules"]), 18)
+
+        # Registrar sessão de 45 min
+        s_res = self.client.post(
+            "/api/sessions",
+            json={"discipline": "ti", "module_id": "ti-01", "duration_seconds": 2700, "mode": "pomodoro50"},
+        )
+        self.assertEqual(s_res.status_code, 200)
+        sid = s_res.json()["session"]["id"]
+        self.assertGreaterEqual(s_res.json()["analytics"]["today_minutes"], 45.0)
+
+        # Remover sessão
+        del_res = self.client.delete(f"/api/sessions/{sid}")
+        self.assertEqual(del_res.status_code, 200)
+        self.assertTrue(del_res.json()["deleted"])
+
+    def test_module_detail_and_progress(self):
+        r = self.client.get("/api/modules/ti-01")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["id"], "ti-01")
+
+        upd = self.client.put(
+            "/api/modules/ti-01/progress",
+            json={"status": "completed", "notes": "Revisar match/case e MRO"},
+        )
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.json()["progress"]["status"], "completed")
+
+    def test_question_answering_and_official_simulado_scoring(self):
+        q = ALL_QUESTIONS[0]
+        ans = self.client.post(
+            f"/api/questions/{q['id']}/answer",
+            json={"selected_option": q["answer"]},
+        )
+        self.assertEqual(ans.status_code, 200)
+        self.assertTrue(ans.json()["is_correct"])
+
+        # Gerar Simulado Oficial de 50 questões (25 TI + 15 Leg + 10 PT)
+        gen = self.client.post("/api/simulado/generate", json={"kind": "completo"})
+        self.assertEqual(gen.status_code, 200)
+        sim_q = gen.json()["questions"]
+        self.assertEqual(len(sim_q), 50)
+        self.assertEqual(sum(1 for x in sim_q if x["discipline"] == "ti"), 25)
+        self.assertEqual(sum(1 for x in sim_q if x["discipline"] == "legislacao"), 15)
+        self.assertEqual(sum(1 for x in sim_q if x["discipline"] == "portugues"), 10)
+
+        # Submeter todas corretas -> deve dar exatamente 100.0 pts e approved=True
+        from data.content import QUESTIONS_BY_ID
+        perfect_answers = {x["id"]: QUESTIONS_BY_ID[x["id"]]["answer"] for x in sim_q}
+        sub = self.client.post(
+            "/api/simulado/submit",
+            json={
+                "kind": "completo",
+                "duration_seconds": 3600,
+                "question_ids": [x["id"] for x in sim_q],
+                "answers": perfect_answers,
+            },
+        )
+        self.assertEqual(sub.status_code, 200)
+        self.assertEqual(sub.json()["simulado"]["score_points"], 100.0)
+        self.assertTrue(sub.json()["simulado"]["approved"])
+
+    def test_backup_export_and_import(self):
+        exp = self.client.get("/api/backup/export")
+        self.assertEqual(exp.status_code, 200)
+        backup = exp.json()
+        self.assertEqual(backup["version"], 1)
+
+        imp = self.client.post("/api/backup/import", json=backup)
+        self.assertEqual(imp.status_code, 200)
+        self.assertIn("imported", imp.json())
+
+
+if __name__ == "__main__":
+    unittest.main()
