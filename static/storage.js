@@ -1,9 +1,7 @@
 /**
- * Camada de Dados Híbrida do IFFar Study Studio:
- * - Quando rodando localmente com FastAPI (/api/health OK): usa SQLite local via API REST.
- * - Quando publicado na Vercel (estático/serverless): carrega /data/bundle.json pela CDN
- *   e persiste sessões, progresso, questões e simulados no navegador (localStorage),
- *   mantendo 100% das funcionalidades e a fórmula oficial DPO = 2 * (CG + CE).
+ * Camada de Dados Unificada do IFFar Study Studio:
+ * - Usa a API FastAPI (/api/*) conectada ao Neon PostgreSQL na Vercel e no ambiente local.
+ * - Mantém fallback automático para /data/bundle.json + localStorage caso aberta puramente offline.
  */
 
 const LS_KEY = "iffar_study_studio_state_v1";
@@ -30,6 +28,7 @@ function readLocalState() {
       theme: "dark",
       cycle_index: 0,
       reader_font_size: 16.5,
+      last_activity: null,
     },
     sessions: [],
     module_progress: {},
@@ -59,18 +58,16 @@ function writeLocalState(st) {
 
 async function ensureMode() {
   if (_mode) return _mode;
-  const isLocalFastApi =
-    (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") &&
-    window.location.port === "8765";
-  if (isLocalFastApi) {
-    try {
-      const res = await fetch("/api/health", { cache: "no-store" });
-      if (res.ok && (res.headers.get("content-type") || "").includes("application/json")) {
+  try {
+    const res = await fetch("/api/health", { cache: "no-store" });
+    if (res.ok && (res.headers.get("content-type") || "").includes("application/json")) {
+      const data = await res.json();
+      if (data && data.status === "ok") {
         _mode = "api";
         return _mode;
       }
-    } catch (_) {}
-  }
+    }
+  } catch (_) {}
   _mode = "static";
   const bundleUrl = new URL("./data/bundle.json", import.meta.url);
   const bRes = await fetch(bundleUrl);

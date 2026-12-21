@@ -1210,6 +1210,14 @@ button {
 .editorial-section {
   width: 100%;
   margin-bottom: var(--sp-8);
+  scroll-margin-top: 86px;
+  border-radius: var(--radius-md);
+  transition: background-color 400ms var(--ease-out), box-shadow 400ms var(--ease-out);
+}
+
+.editorial-section.section-resumed {
+  background: var(--primary-soft);
+  box-shadow: 0 0 0 10px var(--primary-soft);
 }
 
 .editorial-section:last-of-type {

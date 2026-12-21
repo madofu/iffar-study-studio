@@ -5,6 +5,7 @@ Concurso IFFar Edital nº 406/2026 (FUNDATEC) — Analista de TI (Desenvolvedor 
 
 from __future__ import annotations
 
+import logging
 import random
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -31,12 +32,17 @@ from data.content import (
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
-db.init_db()
+logger = logging.getLogger("iffar_study.api")
+
+try:
+    db.init_db()
+except Exception:
+    logger.exception("Falha na inicialização inicial do banco; será tentada novamente na primeira requisição.")
 
 app = FastAPI(
     title="IFFar Study Studio API",
-    description="Plataforma local de estudos para Analista de TI (Python) — IFFar 2026 / FUNDATEC",
-    version="1.0.0",
+    description="Plataforma de estudos para Analista de TI (Python) — IFFar 2026 / FUNDATEC",
+    version="1.1.0",
 )
 
 app.add_middleware(
@@ -54,6 +60,7 @@ class SettingsUpdate(BaseModel):
     theme: Optional[str] = Field(default=None, pattern="^(light|dark)$")
     cycle_index: Optional[int] = Field(default=None, ge=0, le=9)
     reader_font_size: Optional[int] = Field(default=None, ge=13, le=22)
+    last_activity: Optional[Dict[str, Any]] = None
 
 
 class SessionCreate(BaseModel):
@@ -96,6 +103,7 @@ class PlanTaskUpdate(BaseModel):
 def health() -> Dict[str, Any]:
     return {
         "status": "ok",
+        "storage": "neon_postgres" if db.is_postgres_active() else "sqlite",
         "modules": len(ALL_MODULES),
         "questions": len(ALL_QUESTIONS),
     }

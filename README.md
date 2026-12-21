@@ -9,8 +9,8 @@ Plataforma completa de estudos focada 100% no **Concurso Público do Instituto F
 - **Simulado Oficial Cronometrado:** 50 questões (`25 TI + 15 Leg + 10 Port`) em 3h30min com fórmula oficial `DPO = 2 × (CG + CE)` e validação dos mínimos eliminatórios.
 - **Tema Claro e Tema Escuro** em 1 clique.
 
-## Deploy na Vercel (1 clique)
-Este repositório já inclui `vercel.json` (`outputDirectory: "static"`) e `static/data/bundle.json` gerado automaticamente a partir dos módulos Python. Basta importar o repositório na Vercel (sem comando de build necessário) para publicar imediatamente.
+## Deploy na Vercel + Neon Postgres
+Este repositório roda o backend FastAPI como Vercel Function (`api/index.py`, região `gru1` São Paulo) conectado ao banco dedicado `iffar_study` na Neon Postgres (`DATABASE_URL`), sincronizando tempo de estudo, apostilas, último ponto lido ("Continuar de onde parei"), questões, simulados e plano entre trabalho, casa e celular.
 
 ## Execução local (FastAPI + SQLite)
 ```bash

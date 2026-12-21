@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,8 @@ from pathlib import Path
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
+
+_SAVED_DATABASE_URL = os.environ.pop("DATABASE_URL", None)
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -21,15 +24,19 @@ from data.content import ALL_MODULES, ALL_QUESTIONS, MODULES_BY_ID  # noqa: E402
 class TestIFFarStudyOS(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._saved_env = os.environ.pop("DATABASE_URL", _SAVED_DATABASE_URL)
         cls._tmp = tempfile.TemporaryDirectory(prefix="iffar_test_db_")
         cls._orig_db = db.DB_PATH
         db.DB_PATH = Path(cls._tmp.name) / "test_study.db"
+        db._INITIALIZED_TARGETS.clear()
         db.init_db(db.DB_PATH)
         cls.client = TestClient(app)
 
     @classmethod
     def tearDownClass(cls):
         db.DB_PATH = cls._orig_db
+        if cls._saved_env:
+            os.environ["DATABASE_URL"] = cls._saved_env
         cls._tmp.cleanup()
 
     def test_content_integrity_18_modules_and_150_questions(self):
@@ -132,6 +139,26 @@ class TestIFFarStudyOS(unittest.TestCase):
         imp = self.client.post("/api/backup/import", json=backup)
         self.assertEqual(imp.status_code, 200)
         self.assertIn("imported", imp.json())
+
+    def test_last_activity_resume_persistence(self):
+        payload = {
+            "last_activity": {
+                "type": "module",
+                "module_id": "ti-03",
+                "module_title": "Orientação a Objetos em Python, SOLID e Padrões de Projeto",
+                "discipline": "ti",
+                "section_id": "ti-03-s2",
+                "section_heading": "2. Herança Múltipla, MRO (Linearização C3), super() e Polimorfismo",
+                "updated_at": "2026-12-21T14:45:00",
+            }
+        }
+        res = self.client.patch("/api/settings", json=payload)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["last_activity"]["module_id"], "ti-03")
+        self.assertEqual(res.json()["last_activity"]["section_id"], "ti-03-s2")
+
+        boot = self.client.get("/api/bootstrap").json()
+        self.assertEqual(boot["analytics"]["settings"]["last_activity"]["section_id"], "ti-03-s2")
 
 
 if __name__ == "__main__":

@@ -305,7 +305,107 @@ async function loadBootstrap() {
   }
 }
 
+let _sectionObserver = null;
+let _activitySaveTimer = null;
+
+function cleanupSectionObserver() {
+  if (_sectionObserver) {
+    _sectionObserver.disconnect();
+    _sectionObserver = null;
+  }
+  if (_activitySaveTimer) {
+    clearTimeout(_activitySaveTimer);
+    _activitySaveTimer = null;
+  }
+}
+
+function saveLastActivity(activity, { debounceMs = 0 } = {}) {
+  if (!activity || !state.bootstrap) return;
+  const payload = {
+    ...activity,
+    updated_at: new Date().toISOString().slice(0, 19),
+  };
+  state.bootstrap.analytics.settings.last_activity = payload;
+
+  const commit = () => {
+    dataClient.patchSettings({ last_activity: payload }).catch(() => {});
+  };
+
+  if (debounceMs > 0) {
+    clearTimeout(_activitySaveTimer);
+    _activitySaveTimer = setTimeout(commit, debounceMs);
+  } else {
+    clearTimeout(_activitySaveTimer);
+    commit();
+  }
+}
+
+function resolveResumeTarget(lastActivity, modules) {
+  if (lastActivity && lastActivity.type === "module" && lastActivity.module_id) {
+    const mod = modules.find((m) => m.id === lastActivity.module_id);
+    if (mod) {
+      const secPart = lastActivity.section_heading ? ` · ${lastActivity.section_heading}` : "";
+      return {
+        hasHistory: true,
+        summary: `Último ponto: ${mod.title}${secPart}`,
+        run: () => openApostilaFullPage(mod.id, lastActivity.section_id || null),
+      };
+    }
+  }
+
+  if (lastActivity && lastActivity.type === "questions") {
+    const discLabel = DISC_LABELS[lastActivity.discipline] || "Todas as disciplinas";
+    const topicPart = lastActivity.topic ? ` (${lastActivity.topic})` : "";
+    return {
+      hasHistory: true,
+      summary: `Último ponto: Questões — ${discLabel}${topicPart}`,
+      run: async () => {
+        state.qbank.discipline = lastActivity.discipline || "all";
+        state.qbank.moduleId = lastActivity.module_id || "all";
+        state.qbank.status = "all";
+        state.qbank.difficulty = "all";
+        state.qbank.searchQuery = "";
+        state.qbank.items = [];
+        await navigateTo("questoes");
+        if (lastActivity.question_id && state.qbank.items.length > 0) {
+          const idx = state.qbank.items.findIndex((item) => item.id === lastActivity.question_id);
+          if (idx >= 0) {
+            const nextIdx = idx + 1 < state.qbank.items.length ? idx + 1 : idx;
+            state.qbank.currentIndex = nextIdx;
+            renderView();
+          }
+        }
+      },
+    };
+  }
+
+  if (lastActivity && lastActivity.type === "simulado") {
+    return {
+      hasHistory: true,
+      summary: "Último ponto: Simulado Oficial FUNDATEC",
+      run: () => navigateTo("simulado"),
+    };
+  }
+
+  const fallbackMod =
+    modules.find((m) => m.status === "in_progress") ||
+    modules.find((m) => m.status === "pending") ||
+    modules[0];
+
+  return {
+    hasHistory: false,
+    summary: fallbackMod
+      ? `Próximo passo recomendado: ${fallbackMod.title}`
+      : "Comece sua preparação pelas apostilas do edital",
+    run: () => {
+      if (fallbackMod) openApostilaFullPage(fallbackMod.id);
+      else navigateTo("apostilas");
+    },
+  };
+}
+
 async function navigateTo(view, opts = {}) {
+  cleanupSectionObserver();
   state.view = view;
   closeMobileDrawer();
   if (view === "apostilas" && !opts.keepReaderMode) {
@@ -322,7 +422,8 @@ async function navigateTo(view, opts = {}) {
   document.getElementById("mainContent")?.focus({ preventScroll: true });
 }
 
-async function openApostilaFullPage(moduleId) {
+async function openApostilaFullPage(moduleId, targetSectionId = null) {
+  cleanupSectionObserver();
   state.view = "apostilas";
   state.reader.mode = "article";
   state.reader.selectedModuleId = moduleId;
@@ -340,7 +441,38 @@ async function openApostilaFullPage(moduleId) {
     state.reader.loading = false;
     syncChrome();
     renderView();
-    window.scrollTo({ top: 0, behavior: "instant" });
+
+    const detail = state.reader.moduleDetail;
+    if (detail) {
+      const targetSec =
+        (targetSectionId && detail.sections.find((s) => s.id === targetSectionId)) ||
+        detail.sections[0] ||
+        null;
+
+      saveLastActivity({
+        type: "module",
+        module_id: detail.id,
+        module_title: detail.title,
+        discipline: detail.discipline,
+        section_id: targetSec ? targetSec.id : "",
+        section_heading: targetSec ? targetSec.heading : "",
+      });
+
+      if (targetSectionId) {
+        requestAnimationFrame(() => {
+          const secEl = document.getElementById(`sec-${targetSectionId}`);
+          if (secEl) {
+            secEl.scrollIntoView({ behavior: "smooth", block: "start" });
+            secEl.classList.add("section-resumed");
+            setTimeout(() => secEl.classList.remove("section-resumed"), 1800);
+          } else {
+            window.scrollTo({ top: 0, behavior: "instant" });
+          }
+        });
+      } else {
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
+    }
   }
 }
 
@@ -410,10 +542,9 @@ function build14DayChartSvg(days, goalMinutes) {
 }
 
 function renderDashboard(container) {
-  const { analytics: an, modules, cycle_blocks, exam } = state.bootstrap;
+  const { analytics: an, modules, exam } = state.bootstrap;
   const remainingToday = Math.max(0, Math.round(an.daily_goal_minutes - an.today_minutes));
-  const cycleBlock = cycle_blocks[an.settings.cycle_index % cycle_blocks.length];
-  const nextPendingMod = modules.find((m) => m.status === "pending" || m.status === "in_progress") || modules[0];
+  const resumeTarget = resolveResumeTarget(an.settings.last_activity, modules);
   const filteredModsForTimer = modules.filter((m) => m.discipline === state.timer.discipline);
   const urgentToday = new Date().toISOString().slice(0, 10);
 
@@ -428,19 +559,11 @@ function renderDashboard(container) {
     <section class="hero-banner" aria-label="Resumo do concurso e meta de hoje">
       <div>
         <h2>Concurso IFFar 2026 — Analista de TI (Desenvolvedor Python)</h2>
-        <p>Faltam <strong>${an.days_remaining} dias</strong> para a prova em 31/01/2027 (manhã, Santa Maria/RS). Próximo bloco do ciclo 50/30/20: <strong>${escapeHtml(cycleBlock.label)}</strong>.</p>
+        <p>Faltam <strong>${an.days_remaining} dias</strong> para a prova em 31/01/2027 (manhã, Santa Maria/RS). ${escapeHtml(resumeTarget.summary)}.</p>
         <div class="hero-cta-row">
-          <button type="button" id="btnHeroStartCycle" class="btn btn-hero">
+          <button type="button" id="btnHeroContinue" class="btn btn-hero">
             ${ICONS.play}
-            <span>Iniciar bloco (${escapeHtml(cycleBlock.label)})</span>
-          </button>
-          <button type="button" id="btnHeroNextMod" class="btn btn-hero-ghost">
-            ${ICONS.book}
-            <span>Abrir próxima apostila</span>
-          </button>
-          <button type="button" id="btnHeroSimulado" class="btn btn-hero-ghost">
-            ${ICONS.timer}
-            <span>Simulado Oficial (50q)</span>
+            <span>Continuar de onde parei</span>
           </button>
         </div>
       </div>
@@ -675,19 +798,10 @@ function renderDashboard(container) {
   `;
 
   // Bindings Dashboard
-  document.getElementById("btnHeroStartCycle")?.addEventListener("click", () => {
-    state.timer.discipline = cycleBlock.discipline;
-    state.timer.mode = "pomodoro50";
-    state.timer.moduleId = "";
-    startStudyTimer();
-    showToast(`Bloco de 50 min iniciado em ${cycleBlock.label}.`);
+  document.getElementById("btnHeroContinue")?.addEventListener("click", () => {
+    resumeTarget.run();
   });
 
-  document.getElementById("btnHeroNextMod")?.addEventListener("click", () => {
-    if (nextPendingMod) openApostilaFullPage(nextPendingMod.id);
-  });
-
-  document.getElementById("btnHeroSimulado")?.addEventListener("click", () => navigateTo("simulado"));
   document.getElementById("btnSeeAllCatalog")?.addEventListener("click", () => navigateTo("apostilas"));
   document.getElementById("btnKpiManual")?.addEventListener("click", openManualModal);
   document.getElementById("btnOpenManual")?.addEventListener("click", openManualModal);
@@ -945,7 +1059,7 @@ function renderApostilaFullReader(container) {
         </section>
 
         <section class="reader-notes-box" aria-label="Anotações pessoais">
-          <label class="field-label" for="txtModNotes">Suas anotações pessoais deste módulo (salvas localmente)</label>
+          <label class="field-label" for="txtModNotes">Suas anotações pessoais deste módulo (sincronizadas na nuvem)</label>
           <textarea id="txtModNotes" class="reader-notes-area" placeholder="Anote dúvidas, artigos que precisa reler ou links das videoaulas que gostou...">${escapeHtml(detail.notes || "")}</textarea>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <button type="button" id="btnSaveModNotes" class="btn btn-sm">Salvar anotações</button>
@@ -982,6 +1096,7 @@ function renderApostilaFullReader(container) {
   `;
 
   document.getElementById("btnBackToCatalog")?.addEventListener("click", () => {
+    cleanupSectionObserver();
     state.reader.mode = "catalog";
     syncChrome();
     window.scrollTo({ top: 0, behavior: "instant" });
@@ -1046,6 +1161,52 @@ function renderApostilaFullReader(container) {
 
   document.getElementById("btnPrevMod")?.addEventListener("click", () => prevMod && openApostilaFullPage(prevMod.id));
   document.getElementById("btnNextMod")?.addEventListener("click", () => nextMod && openApostilaFullPage(nextMod.id));
+
+  // Rastreia a seção atual durante a leitura para o botão "Continuar de onde parei"
+  cleanupSectionObserver();
+  const sectionMap = Object.fromEntries(detail.sections.map((s) => [`sec-${s.id}`, s]));
+  container.querySelectorAll(".toc-link").forEach((link) => {
+    link.addEventListener("click", () => {
+      const targetKey = (link.getAttribute("href") || "").replace(/^#/, "");
+      const sec = sectionMap[targetKey];
+      if (sec) {
+        saveLastActivity({
+          type: "module",
+          module_id: detail.id,
+          module_title: detail.title,
+          discipline: detail.discipline,
+          section_id: sec.id,
+          section_heading: sec.heading,
+        });
+      }
+    });
+  });
+
+  if (typeof IntersectionObserver !== "undefined") {
+    _sectionObserver = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.find((entry) => entry.isIntersecting);
+        if (!visible) return;
+        const sec = sectionMap[visible.target.id];
+        if (!sec) return;
+        const cur = state.bootstrap?.analytics?.settings?.last_activity;
+        if (cur && cur.type === "module" && cur.module_id === detail.id && cur.section_id === sec.id) return;
+        saveLastActivity(
+          {
+            type: "module",
+            module_id: detail.id,
+            module_title: detail.title,
+            discipline: detail.discipline,
+            section_id: sec.id,
+            section_heading: sec.heading,
+          },
+          { debounceMs: 1200 }
+        );
+      },
+      { rootMargin: "-15% 0px -65% 0px", threshold: 0.05 }
+    );
+    container.querySelectorAll(".editorial-section").forEach((el) => _sectionObserver.observe(el));
+  }
 }
 
 async function adjustReaderFont(delta) {
@@ -1306,6 +1467,13 @@ async function submitCurrentQuestionAnswer() {
       answered_at: res.attempt.answered_at,
     };
     state.bootstrap.analytics = res.analytics;
+    saveLastActivity({
+      type: "questions",
+      discipline: state.qbank.discipline !== "all" ? state.qbank.discipline : q.discipline,
+      module_id: state.qbank.moduleId !== "all" ? state.qbank.moduleId : q.module_id,
+      question_id: q.id,
+      topic: q.topic,
+    });
     syncChrome();
     renderView();
   } catch (err) {
@@ -1354,6 +1522,7 @@ async function startSimulado(kind) {
       reviewFilter: "all",
     };
     window.scrollTo({ top: 0, behavior: "instant" });
+    saveLastActivity({ type: "simulado", kind: data.kind });
     renderView();
   } catch (err) {
     showToast(err.message);
