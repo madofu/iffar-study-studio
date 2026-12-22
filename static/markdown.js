@@ -172,3 +172,52 @@ export function renderMarkdown(mdText) {
 
   return html.join("\n");
 }
+
+/**
+ * Quebra uma seção extensa em pílulas/tópicos leves (por subtítulo ###),
+ * permitindo estudar 1 bloco focado por vez sem parede de texto aglomerada.
+ */
+export function splitMarkdownIntoPills(mdText) {
+  if (!mdText) return [];
+  const raw = String(mdText).replace(/\r\n/g, "\n").trim();
+  const lines = raw.split("\n");
+  const chunks = [];
+  let currentTitle = "Conceito Principal";
+  let currentLines = [];
+  let inCode = false;
+
+  const flush = () => {
+    const body = currentLines.join("\n").trim();
+    if (!body) return;
+    const hasCode = /```/.test(body);
+    const hasTable = /\n\s*\|?[\s:-]+\|[\s|:-]*/.test(body);
+    chunks.push({
+      title: currentTitle,
+      body_md: body,
+      hasCode,
+      hasTable,
+    });
+  };
+
+  for (const line of lines) {
+    if (/^```/.test(line.trim())) inCode = !inCode;
+    const hMatch = !inCode ? line.trim().match(/^###\s+(.+)$/) : null;
+    if (hMatch) {
+      flush();
+      currentTitle = hMatch[1]
+        .replace(/\*\*/g, "")
+        .replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, "$1")
+        .replace(/`/g, "")
+        .trim();
+      currentLines = [];
+    } else {
+      currentLines.push(line);
+    }
+  }
+  flush();
+
+  if (chunks.length === 0 && raw) {
+    return [{ title: "Conteúdo Principal", body_md: raw, hasCode: /```/.test(raw), hasTable: false }];
+  }
+  return chunks;
+}

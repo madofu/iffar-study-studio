@@ -442,11 +442,17 @@ def get_module_detail(
         raise HTTPException(status_code=404, detail="Apostila não encontrada.")
     uid = user["id"]
     prog = db.get_all_module_progress(user_id=uid).get(module_id, {})
-    q_counts = get_questions_count_by_module()
-    q_total = q_counts.get(module_id, 0)
+    attempts = db.get_latest_attempts_map(user_id=uid)
+    mod_questions = [
+        {**q, "last_attempt": attempts.get(q["id"])}
+        for q in ALL_QUESTIONS
+        if q["module_id"] == module_id
+    ]
+    q_total = len(mod_questions)
     return {
         **mod,
         "questions_count": q_total,
+        "module_questions": mod_questions,
         "status": prog.get("status", "pending"),
         "notes": prog.get("notes", ""),
         "read_sections": prog.get("read_sections", []),
@@ -454,6 +460,51 @@ def get_module_detail(
         "highlights": db.list_module_highlights(module_id, user_id=uid),
         "module_stats": db.get_module_question_stats(module_id, q_total, user_id=uid),
     }
+
+
+@app.get("/api/flashcards")
+def get_flashcards(
+    discipline: Optional[str] = None,
+    module_id: Optional[str] = None,
+    _: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    cards: List[Dict[str, Any]] = []
+    for mod in ALL_MODULES:
+        if discipline and discipline != "all" and mod["discipline"] != discipline:
+            continue
+        if module_id and module_id != "all" and mod["id"] != module_id:
+            continue
+        for idx, g in enumerate(mod.get("glossary", []), start=1):
+            cards.append(
+                {
+                    "id": f"fc-g-{mod['id']}-{idx}",
+                    "kind": "Conceito / Glossário",
+                    "discipline": mod["discipline"],
+                    "module_id": mod["id"],
+                    "module_title": mod["title"],
+                    "front": g["term"],
+                    "hint": f"Tradução / ideia em {mod['discipline_label']}",
+                    "back_title": g["pt"],
+                    "back_body": g["meaning"],
+                }
+            )
+        for sec in mod.get("sections", []):
+            cq = sec.get("check_question") or {}
+            if cq.get("prompt") and cq.get("answer"):
+                cards.append(
+                    {
+                        "id": f"fc-c-{sec['id']}",
+                        "kind": "Teste Relâmpago",
+                        "discipline": mod["discipline"],
+                        "module_id": mod["id"],
+                        "module_title": mod["title"],
+                        "front": cq["prompt"],
+                        "hint": sec["heading"],
+                        "back_title": "Resposta explicada",
+                        "back_body": cq["answer"],
+                    }
+                )
+    return {"total": len(cards), "items": cards}
 
 
 @app.put("/api/modules/{module_id}/progress")

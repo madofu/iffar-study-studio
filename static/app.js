@@ -1,5 +1,5 @@
 import { applyHighlightsToArticle, extractSelectionContext } from "./highlighter.js";
-import { escapeHtml, renderMarkdown } from "./markdown.js";
+import { escapeHtml, renderMarkdown, splitMarkdownIntoPills } from "./markdown.js";
 import { dataClient, setUnauthorizedHandler } from "./storage.js";
 
 /* ==========================================================================
@@ -31,11 +31,16 @@ const ICONS = {
   highlighter: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>`,
   sparkles: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/></svg>`,
   globe: `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`,
+  layers: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="16" height="13" rx="2"/><path d="M6 6V4a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-2"/></svg>`,
+  shuffle: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>`,
+  compass: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>`,
+  fileText: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>`,
 };
 
 const VIEW_TITLES = {
   dashboard: "Painel Inicial",
-  apostilas: "Apostilas do Edital",
+  apostilas: "Aulas e Apostilas",
+  flashcards: "Cartões Rápidos (Flashcards)",
   questoes: "Banco de Questões FUNDATEC",
   simulado: "Simulado Oficial IFFar",
   plano: "Plano de 6 Semanas e Histórico",
@@ -71,12 +76,31 @@ const state = {
     intervalId: null,
   },
   reader: {
-    mode: "catalog", // "catalog" (blocos visuais) | "article" (leitura largura total)
+    mode: "catalog", // "catalog" (blocos visuais) | "article" (aula guiada / cartões / texto completo)
+    studyStyle: "guided", // "guided" | "flashcards" | "full"
+    activeStepIndex: 0,
+    activePillIndex: 0,
+    showAllPills: false,
+    showGlossary: false,
+    glossaryQuery: "",
+    inlineQuizIndex: 0,
+    inlineSelected: null,
+    inlineFeedback: null,
+    moduleDeck: null,
     filterDiscipline: "all",
     searchQuery: "",
     selectedModuleId: null,
     moduleDetail: null,
     loading: false,
+  },
+  flashcards: {
+    allItems: [],
+    loaded: false,
+    loading: false,
+    filterDiscipline: "all",
+    filterKind: "all",
+    filterModuleId: "all",
+    deck: null,
   },
   qbank: {
     discipline: "all",
@@ -485,6 +509,7 @@ function resolveResumeTarget(lastActivity, modules) {
 
 async function navigateTo(view, opts = {}) {
   cleanupSectionObserver();
+  hideHighlightBars();
   state.view = view;
   closeMobileDrawer();
   if (view === "apostilas" && !opts.keepReaderMode) {
@@ -497,15 +522,115 @@ async function navigateTo(view, opts = {}) {
     await fetchQuestions();
     return;
   }
+  if (view === "flashcards" && !state.flashcards.loaded) {
+    await loadAllFlashcards();
+    return;
+  }
   renderView();
   document.getElementById("mainContent")?.focus({ preventScroll: true });
 }
 
-async function openApostilaFullPage(moduleId, targetSectionId = null) {
+function createDeckState(cards = []) {
+  return {
+    queue: cards.slice(),
+    index: 0,
+    flipped: false,
+    masteredIds: new Set(),
+    reviewAgainCount: 0,
+    totalUnique: cards.length,
+  };
+}
+
+function buildModuleFlashcards(detail) {
+  if (!detail) return [];
+  const cards = [];
+  (detail.glossary || []).forEach((g, idx) => {
+    cards.push({
+      id: `fc-g-${detail.id}-${idx + 1}`,
+      kind: "Conceito / Glossário",
+      discipline: detail.discipline,
+      module_id: detail.id,
+      module_title: detail.title,
+      front: g.term,
+      hint: `Tradução / ideia em ${detail.discipline_label}`,
+      back_title: g.pt,
+      back_body: g.meaning,
+    });
+  });
+  (detail.sections || []).forEach((sec) => {
+    if (sec.check_question?.prompt && sec.check_question?.answer) {
+      cards.push({
+        id: `fc-c-${sec.id}`,
+        kind: "Teste Relâmpago",
+        discipline: detail.discipline,
+        module_id: detail.id,
+        module_title: detail.title,
+        front: sec.check_question.prompt,
+        hint: sec.heading,
+        back_title: "Resposta explicada",
+        back_body: sec.check_question.answer,
+      });
+    }
+  });
+  return cards;
+}
+
+function getQuestionsForStep(detail, stepIdx) {
+  const qs = detail?.module_questions || [];
+  const totalSteps = detail?.sections?.length || 1;
+  if (!qs.length) return [];
+  const out = [];
+  qs.forEach((q, idx) => {
+    const assigned = Math.min(totalSteps - 1, Math.floor((idx * totalSteps) / qs.length));
+    if (assigned === stepIdx) out.push(q);
+  });
+  if (!out.length && qs[stepIdx % qs.length]) out.push(qs[stepIdx % qs.length]);
+  return out;
+}
+
+function resetStepLocalState() {
+  state.reader.activePillIndex = 0;
+  state.reader.showAllPills = false;
+  state.reader.inlineQuizIndex = 0;
+  state.reader.inlineSelected = null;
+  state.reader.inlineFeedback = null;
+}
+
+function goToLessonStep(stepIdx) {
+  const detail = state.reader.moduleDetail;
+  if (!detail) return;
+  const maxStep = detail.sections.length; // último índice = Resumo & Notas
+  const clamped = Math.max(0, Math.min(maxStep, stepIdx));
+  state.reader.activeStepIndex = clamped;
+  resetStepLocalState();
+  hideHighlightBars();
+
+  if (clamped < detail.sections.length) {
+    const sec = detail.sections[clamped];
+    saveLastActivity({
+      type: "module",
+      module_id: detail.id,
+      module_title: detail.title,
+      discipline: detail.discipline,
+      section_id: sec.id,
+      section_heading: sec.heading,
+    });
+  }
+
+  renderView();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+async function openApostilaFullPage(moduleId, targetSectionId = null, opts = {}) {
   cleanupSectionObserver();
+  hideHighlightBars();
   state.view = "apostilas";
   state.reader.mode = "article";
+  state.reader.studyStyle = opts.studyStyle || "guided";
   state.reader.selectedModuleId = moduleId;
+  state.reader.showGlossary = false;
+  state.reader.glossaryQuery = "";
+  resetStepLocalState();
   state.reader.loading = true;
   closeMobileDrawer();
   syncChrome();
@@ -518,16 +643,21 @@ async function openApostilaFullPage(moduleId, targetSectionId = null) {
     showToast(`Erro ao carregar apostila: ${err.message}`);
   } finally {
     state.reader.loading = false;
-    syncChrome();
-    renderView();
-
     const detail = state.reader.moduleDetail;
     if (detail) {
-      const targetSec =
-        (targetSectionId && detail.sections.find((s) => s.id === targetSectionId)) ||
-        detail.sections[0] ||
-        null;
+      state.reader.moduleDeck = createDeckState(buildModuleFlashcards(detail));
+      const readSet = new Set(detail.read_sections || []);
+      let startIdx = 0;
+      if (targetSectionId) {
+        const found = detail.sections.findIndex((s) => s.id === targetSectionId);
+        if (found >= 0) startIdx = found;
+      } else {
+        const firstUnread = detail.sections.findIndex((s) => !readSet.has(s.id));
+        startIdx = firstUnread >= 0 ? firstUnread : 0;
+      }
+      state.reader.activeStepIndex = startIdx;
 
+      const targetSec = detail.sections[startIdx] || detail.sections[0] || null;
       saveLastActivity({
         type: "module",
         module_id: detail.id,
@@ -536,21 +666,22 @@ async function openApostilaFullPage(moduleId, targetSectionId = null) {
         section_id: targetSec ? targetSec.id : "",
         section_heading: targetSec ? targetSec.heading : "",
       });
+    }
 
-      if (targetSectionId) {
-        requestAnimationFrame(() => {
-          const secEl = document.getElementById(`sec-${targetSectionId}`);
-          if (secEl) {
-            secEl.scrollIntoView({ behavior: "smooth", block: "start" });
-            secEl.classList.add("section-resumed");
-            setTimeout(() => secEl.classList.remove("section-resumed"), 1800);
-          } else {
-            window.scrollTo({ top: 0, behavior: "instant" });
-          }
-        });
-      } else {
-        window.scrollTo({ top: 0, behavior: "instant" });
-      }
+    syncChrome();
+    renderView();
+
+    if (detail && state.reader.studyStyle === "full" && targetSectionId) {
+      requestAnimationFrame(() => {
+        const secEl = document.getElementById(`sec-${targetSectionId}`);
+        if (secEl) {
+          secEl.scrollIntoView({ behavior: "smooth", block: "start" });
+          secEl.classList.add("section-resumed");
+          setTimeout(() => secEl.classList.remove("section-resumed"), 1800);
+        }
+      });
+    } else {
+      window.scrollTo({ top: 0, behavior: "instant" });
     }
   }
 }
@@ -560,6 +691,7 @@ function renderView() {
   const main = document.getElementById("mainContent");
   if (state.view === "dashboard") renderDashboard(main);
   else if (state.view === "apostilas") renderApostilas(main);
+  else if (state.view === "flashcards") renderFlashcardsView(main);
   else if (state.view === "questoes") renderQuestoes(main);
   else if (state.view === "simulado") renderSimulado(main);
   else if (state.view === "plano") renderPlano(main);
@@ -717,10 +849,13 @@ function renderDashboard(container) {
     <section aria-label="Mapa de apostilas por disciplina">
       <div class="section-bar" style="margin-bottom: var(--sp-4);">
         <div>
-          <h2>Mapa de Conteúdos e Apostilas do Edital</h2>
-          <p class="panel-sub">Clique em qualquer apostila abaixo para abrir o material completo ocupando toda a página.</p>
+          <h2>Mapa de Aulas e Conteúdos do Edital</h2>
+          <p class="panel-sub">Clique em qualquer módulo para estudar em Aula Guiada (micro-etapas + prática imediata) ou Cartões Rápidos.</p>
         </div>
-        <button type="button" id="btnSeeAllCatalog" class="btn btn-sm">Ver catálogo em grade</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="btnDashFlashcards" class="btn btn-sm">${ICONS.layers}<span>Cartões Rápidos</span></button>
+          <button type="button" id="btnSeeAllCatalog" class="btn btn-sm">Ver catálogo em grade</button>
+        </div>
       </div>
 
       <div class="edital-blocks-grid">
@@ -881,6 +1016,7 @@ function renderDashboard(container) {
     resumeTarget.run();
   });
 
+  document.getElementById("btnDashFlashcards")?.addEventListener("click", () => navigateTo("flashcards"));
   document.getElementById("btnSeeAllCatalog")?.addEventListener("click", () => navigateTo("apostilas"));
   document.getElementById("btnKpiManual")?.addEventListener("click", openManualModal);
   document.getElementById("btnOpenManual")?.addEventListener("click", openManualModal);
@@ -1012,7 +1148,7 @@ function renderApostilas(container) {
                    <div class="apostila-card-foot">
                      <span class="tag ${m.priority === "Alta" ? "tag-warning" : "tag-neutral"}">Prioridade ${escapeHtml(m.priority)}</span>
                      <button type="button" class="btn btn-primary btn-sm" data-open-full-mod="${m.id}">
-                       <span>Abrir apostila</span>
+                       <span>Iniciar aula</span>
                        ${ICONS.arrowRight}
                      </button>
                    </div>
@@ -1071,8 +1207,473 @@ function positionFloatingBar(barEl, rect) {
   barEl.style.top = `${Math.round(top)}px`;
 }
 
+function cleanStepShortTitle(heading) {
+  return String(heading || "")
+    .replace(/^\d+\.\s*/, "")
+    .trim();
+}
+
+function recomputeModuleStats(detail) {
+  const qs = detail?.module_questions || [];
+  let answered = 0;
+  let correct = 0;
+  for (const q of qs) {
+    if (q.last_attempt) {
+      answered += 1;
+      if (q.last_attempt.is_correct) correct += 1;
+    }
+  }
+  const wrong = answered - correct;
+  detail.module_stats = {
+    total: qs.length,
+    answered,
+    correct,
+    wrong,
+    accuracy_pct: answered ? Math.round((correct / answered) * 1000) / 10 : 0,
+  };
+}
+
+async function toggleSectionRead(detail, secId, forceRead = null) {
+  const curSet = new Set(detail.read_sections || []);
+  const shouldRead = forceRead === null ? !curSet.has(secId) : Boolean(forceRead);
+  if (shouldRead) curSet.add(secId);
+  else curSet.delete(secId);
+
+  const nextList = Array.from(curSet);
+  let nextStatus = detail.status || "pending";
+  if (nextList.length === detail.sections.length && nextStatus !== "reviewed") nextStatus = "completed";
+  else if (nextList.length > 0 && nextStatus === "pending") nextStatus = "in_progress";
+
+  const res = await dataClient.updateModuleProgress(detail.id, {
+    status: nextStatus,
+    read_sections: nextList,
+  });
+  detail.read_sections = res.progress.read_sections || nextList;
+  detail.status = res.progress.status || nextStatus;
+  const sumItem = state.bootstrap.modules.find((m) => m.id === detail.id);
+  if (sumItem) {
+    sumItem.status = detail.status;
+    sumItem.read_sections_count = detail.read_sections.length;
+  }
+  state.bootstrap.analytics = res.analytics;
+  syncChrome();
+}
+
+function renderGlossaryDrawerHtml(detail) {
+  const glossary = detail.glossary || [];
+  if (!state.reader.showGlossary || glossary.length === 0) return "";
+  const q = (state.reader.glossaryQuery || "").trim().toLowerCase();
+  const filtered = q
+    ? glossary.filter((g) => `${g.term} ${g.pt} ${g.meaning}`.toLowerCase().includes(q))
+    : glossary;
+
+  return `
+    <section class="glossary-drawer" aria-label="Dicionário sob demanda">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div style="display:inline-flex;align-items:center;gap:8px;font-weight:800;font-size:0.96rem;">
+          ${ICONS.globe}
+          <span>Dicionário Rápido ${detail.discipline === "ti" ? "(Inglês ↔ Português)" : "(Termos-Chave em Português Claro)"}</span>
+          <span class="tag tag-neutral tabular">${filtered.length}/${glossary.length}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex:1;justify-content:flex-end;min-width:220px;">
+          <input
+            type="search"
+            id="glossarySearchInput"
+            class="field-input"
+            style="min-height:36px;max-width:290px;padding:6px 12px;font-size:0.86rem;"
+            placeholder="Filtrar termo ou tradução..."
+            value="${escapeHtml(state.reader.glossaryQuery)}"
+            aria-label="Filtrar termos do dicionário"
+          />
+          <button type="button" id="btnCloseGlossary" class="btn btn-sm">Fechar</button>
+        </div>
+      </div>
+
+      ${
+        filtered.length === 0
+          ? `<p style="font-size:0.88rem;color:var(--text-muted);">Nenhum termo encontrado para “${escapeHtml(state.reader.glossaryQuery)}”.</p>`
+          : `<div class="glossary-grid" style="padding:0;">
+               ${filtered
+                 .map(
+                   (g) => `
+                 <div class="glossary-item">
+                   <div class="glossary-term-line">
+                     <span class="glossary-term">${escapeHtml(g.term)}</span>
+                     <span style="color:var(--text-muted);">→</span>
+                     <span class="glossary-pt">${escapeHtml(g.pt)}</span>
+                   </div>
+                   <div class="glossary-meaning">${escapeHtml(g.meaning)}</div>
+                 </div>`
+                 )
+                 .join("")}
+             </div>`
+      }
+    </section>
+  `;
+}
+
+function renderInlinePracticeHtml(detail, sec, stepIdx) {
+  const stepQuestions = getQuestionsForStep(detail, stepIdx);
+  if (state.reader.inlineQuizIndex >= stepQuestions.length) state.reader.inlineQuizIndex = 0;
+  const activeQ = stepQuestions[state.reader.inlineQuizIndex] || null;
+  const fb = state.reader.inlineFeedback;
+  const letters = ["A", "B", "C", "D"];
+
+  return `
+    <div class="inline-practice-zone" aria-label="Pratique na hora">
+      <div class="inline-practice-head">
+        <div>
+          <h3 style="font-size:1.12rem;font-weight:800;display:inline-flex;align-items:center;gap:8px;">
+            ${ICONS.sparkles}
+            <span>Pratique na hora (Fixação ativa)</span>
+          </h3>
+          <p style="font-size:0.86rem;color:var(--text-secondary);margin-top:2px;">
+            Teste o que acabou de ver antes de passar para a próxima etapa. Suas respostas contam no seu progresso real.
+          </p>
+        </div>
+      </div>
+
+      ${
+        sec.check_question && sec.check_question.prompt
+          ? `<div class="check-card" style="margin-top:0;max-width:none;">
+               <div class="check-card-head">
+                 <span class="check-card-label">${ICONS.lightbulb}<span>Teste relâmpago (10 segundos)</span></span>
+                 <button type="button" class="btn btn-sm" data-toggle-check="${escapeHtml(sec.id)}">Revelar resposta explicada</button>
+               </div>
+               <div class="check-prompt">${renderMarkdown(sec.check_question.prompt).replace(/^<p>|<\/p>$/g, "")}</div>
+               <div id="chk-ans-${escapeHtml(sec.id)}" class="check-answer hidden">
+                 ${renderMarkdown(sec.check_question.answer).replace(/^<p>|<\/p>$/g, "")}
+               </div>
+             </div>`
+          : ""
+      }
+
+      ${
+        activeQ
+          ? `<div class="inline-quiz-wrap">
+               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                   <span class="tag tag-${activeQ.discipline}">Questão estilo FUNDATEC</span>
+                   <span class="tag ${activeQ.difficulty === "Difícil" ? "tag-danger" : activeQ.difficulty === "Média" ? "tag-warning" : "tag-success"}">${escapeHtml(activeQ.difficulty)}</span>
+                   ${
+                     activeQ.last_attempt && !fb
+                       ? `<span class="tag ${activeQ.last_attempt.is_correct ? "tag-success" : "tag-danger"}">
+                            ${activeQ.last_attempt.is_correct ? "Você acertou antes" : "Errou antes — tente novamente"}
+                          </span>`
+                       : ""
+                   }
+                 </div>
+                 ${
+                   stepQuestions.length > 1
+                     ? `<div class="disc-filter-row" role="tablist" aria-label="Questões desta etapa">
+                          ${stepQuestions
+                            .map((sq, qi) => {
+                              const doneMark = sq.last_attempt ? (sq.last_attempt.is_correct ? " · OK" : " · Revisar") : "";
+                              return `<button type="button" class="chip-btn ${qi === state.reader.inlineQuizIndex ? "active" : ""}" data-inline-q="${qi}">Questão ${qi + 1}${doneMark}</button>`;
+                            })
+                            .join("")}
+                        </div>`
+                     : ""
+                 }
+               </div>
+
+               <div class="question-stem prose" style="font-size:0.98rem;">${renderMarkdown(activeQ.stem)}</div>
+
+               <div class="options-list" role="radiogroup" aria-label="Alternativas da questão prática">
+                 ${letters
+                   .map((letter) => {
+                     let cls = "option-btn";
+                     if (fb) {
+                       if (letter === fb.correct_option) cls += " correct";
+                       else if (letter === fb.selected_option && !fb.is_correct) cls += " wrong";
+                     } else if (state.reader.inlineSelected === letter) {
+                       cls += " selected";
+                     }
+                     return `
+                       <div class="option-row">
+                         <button type="button" class="${cls}" data-inline-opt="${letter}" ${fb ? "disabled" : ""}>
+                           <span class="option-letter">${letter}</span>
+                           <span class="option-text">${renderMarkdown(activeQ.options[letter]).replace(/^<p>|<\/p>$/g, "")}</span>
+                         </button>
+                       </div>
+                     `;
+                   })
+                   .join("")}
+               </div>
+
+               ${
+                 fb
+                   ? `<div class="explanation-box ${fb.is_correct ? "ok" : "err"}" role="status">
+                        <strong>${fb.is_correct ? "Acertou! Conteúdo fixado." : `Quase lá — Gabarito oficial: alternativa ${fb.correct_option}`}</strong>
+                        <div class="prose" style="margin-top:8px;">${renderMarkdown(fb.explanation)}</div>
+                      </div>`
+                   : ""
+               }
+
+               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                 ${
+                   !fb
+                     ? `<button type="button" id="btnSubmitInlineQ" class="btn btn-primary btn-sm" ${!state.reader.inlineSelected ? "disabled" : ""}>
+                          ${ICONS.check}
+                          <span>Responder agora</span>
+                        </button>`
+                     : `<div style="display:flex;gap:8px;flex-wrap:wrap;">
+                          ${
+                            state.reader.inlineQuizIndex < stepQuestions.length - 1
+                              ? `<button type="button" id="btnNextInlineQ" class="btn btn-primary btn-sm"><span>Próxima questão desta etapa</span>${ICONS.arrowRight}</button>`
+                              : `<span style="font-size:0.86rem;font-weight:700;color:var(--success-fg);">Prática desta etapa concluída! Você já pode avançar abaixo.</span>`
+                          }
+                          <button type="button" id="btnRetryInlineQ" class="btn btn-sm">Refazer</button>
+                        </div>`
+                 }
+                 <span style="font-size:0.8rem;color:var(--text-muted);">${escapeHtml(activeQ.topic)}</span>
+               </div>
+             </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderGuidedStepHtml(detail, stepIdx, readSet) {
+  const sec = detail.sections[stepIdx];
+  const isRead = readSet.has(sec.id);
+  const pills = splitMarkdownIntoPills(sec.body_md);
+  if (state.reader.activePillIndex >= pills.length) state.reader.activePillIndex = 0;
+  const activePill = pills[state.reader.activePillIndex] || pills[0];
+  const stepMinutes = Math.max(4, Math.round((detail.estimated_minutes || 25) / Math.max(1, detail.sections.length)));
+  const isLastSection = stepIdx === detail.sections.length - 1;
+
+  return `
+    <section id="sec-${escapeHtml(sec.id)}" class="editorial-section lesson-stage-flow">
+      <div>
+        <div class="lesson-kicker-row">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="lesson-step-tag">Etapa ${stepIdx + 1} de ${detail.sections.length}</span>
+            <span class="tag tag-neutral tabular">~${stepMinutes} min</span>
+            ${pills.length > 1 ? `<span class="tag tag-neutral tabular">${pills.length} pílulas curtas</span>` : ""}
+          </div>
+          <button type="button" class="btn-sec-read ${isRead ? "is-read" : ""}" data-toggle-sec-read="${escapeHtml(sec.id)}">
+            ${ICONS.check}
+            <span>${isRead ? "Etapa concluída" : "Marcar etapa"}</span>
+          </button>
+        </div>
+        <h2 class="lesson-stage-title">${escapeHtml(cleanStepShortTitle(sec.heading))}</h2>
+      </div>
+
+      ${
+        sec.easy_explanation
+          ? `<div class="feynman-hero" data-hl-scope>
+               <div class="feynman-hero-label">
+                 ${ICONS.lightbulb}
+                 <span>Entenda em 30 segundos (Método Feynman — sem enrolação)</span>
+               </div>
+               <div class="feynman-hero-text">${renderMarkdown(sec.easy_explanation).replace(/^<p>|<\/p>$/g, "")}</div>
+             </div>`
+          : ""
+      }
+
+      ${
+        pills.length > 1
+          ? `<div class="pill-nav-block">
+               <div class="pill-nav-head">
+                 <span style="font-size:0.9rem;font-weight:800;color:var(--text-primary);">
+                   Estude por partes (${pills.length} tópicos curtos — um de cada vez)
+                 </span>
+                 <button type="button" id="btnToggleAllPills" class="btn btn-ghost btn-sm">
+                   ${state.reader.showAllPills ? "Voltar para 1 tópico por vez" : `Ver todos os ${pills.length} juntos`}
+                 </button>
+               </div>
+
+               ${
+                 state.reader.showAllPills
+                   ? `<div class="prose" data-hl-scope>${renderMarkdown(sec.body_md)}</div>`
+                   : `<div class="pill-tabs-row" role="tablist" aria-label="Tópicos desta etapa">
+                        ${pills
+                          .map(
+                            (p, pi) => `
+                          <button type="button" class="pill-topic-btn ${pi === state.reader.activePillIndex ? "active" : ""}" data-pick-pill="${pi}">
+                            <span class="mono" style="font-size:0.78rem;">${pi + 1}.</span>
+                            <span>${escapeHtml(p.title)}</span>
+                          </button>`
+                          )
+                          .join("")}
+                      </div>
+
+                      <div class="pill-content-stage">
+                        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                          <h3 class="pill-stage-title">${escapeHtml(activePill.title)}</h3>
+                          <span class="tag tag-neutral mono">Tópico ${state.reader.activePillIndex + 1} / ${pills.length}</span>
+                        </div>
+                        <div class="prose" data-hl-scope>${renderMarkdown(activePill.body_md)}</div>
+                        <div class="pill-pager-row">
+                          <button type="button" id="btnPrevPill" class="btn btn-sm" ${state.reader.activePillIndex === 0 ? "disabled" : ""}>
+                            ${ICONS.arrowLeft}
+                            <span>Tópico anterior</span>
+                          </button>
+                          <span class="tabular" style="font-size:0.83rem;font-weight:700;color:var(--text-muted);">
+                            ${state.reader.activePillIndex + 1} de ${pills.length} tópicos
+                          </span>
+                          <button type="button" id="btnNextPill" class="btn btn-sm ${state.reader.activePillIndex < pills.length - 1 ? "btn-primary" : ""}" ${state.reader.activePillIndex >= pills.length - 1 ? "disabled" : ""}>
+                            <span>Próximo tópico</span>
+                            ${ICONS.arrowRight}
+                          </button>
+                        </div>
+                      </div>`
+               }
+             </div>`
+          : `<div class="prose" data-hl-scope>${renderMarkdown(sec.body_md)}</div>`
+      }
+
+      ${
+        sec.fundatec_trap
+          ? `<div class="trap-callout" data-hl-scope style="margin:0;">
+               <div class="trap-callout-title">${ICONS.alert}<span>Pegadinha clássica da FUNDATEC (cuidado na prova!)</span></div>
+               <div>${renderMarkdown(sec.fundatec_trap)}</div>
+             </div>`
+          : ""
+      }
+
+      ${renderInlinePracticeHtml(detail, sec, stepIdx)}
+
+      <div class="lesson-bottom-nav">
+        <button type="button" id="btnPrevLessonStep" class="btn" ${stepIdx === 0 ? "disabled" : ""}>
+          ${ICONS.arrowLeft}
+          <span>Etapa anterior</span>
+        </button>
+
+        <button type="button" id="btnCompleteAndNextStep" class="btn btn-primary">
+          ${ICONS.check}
+          <span>${isLastSection ? "Concluir última etapa e ver Resumo" : "Concluir etapa e avançar"}</span>
+          ${ICONS.arrowRight}
+        </button>
+      </div>
+    </section>
+  `;
+}
+
+function renderGuidedSummaryHtml(detail, prevMod, nextMod) {
+  const deckCount = (state.reader.moduleDeck?.totalUnique || 0);
+  return `
+    <div class="lesson-stage-flow">
+      <div>
+        <span class="lesson-step-tag">Fechamento da Aula · Resumo de Véspera</span>
+        <h2 class="lesson-stage-title">Revisão Rápida & Suas Anotações</h2>
+        <p style="color:var(--text-secondary);margin-top:4px;">
+          Releia os pontos essenciais abaixo para consolidar a memória de longo prazo e treine nos Cartões Rápidos.
+        </p>
+      </div>
+
+      <section class="review-box" style="margin-top:0;" aria-label="Resumo rápido de véspera">
+        <h3>Pontos de ouro para lembrar na prova</h3>
+        <ul>
+          ${detail.quick_review.map((pt) => `<li>${renderMarkdown(pt).replace(/^<p>|<\/p>$/g, "")}</li>`).join("")}
+        </ul>
+      </section>
+
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <button type="button" id="btnSummaryGoCards" class="btn btn-primary">
+          ${ICONS.layers}
+          <span>Treinar ${deckCount} Cartões Rápidos deste módulo</span>
+        </button>
+        <button type="button" id="btnSummaryPracticeAll" class="btn">
+          <span>Fazer todas as ${detail.questions_count} questões deste módulo</span>
+        </button>
+      </div>
+
+      <section class="reader-notes-box" style="margin-top:0;" aria-label="Anotações pessoais">
+        <label class="field-label" for="txtModNotes">Suas anotações pessoais deste módulo (sincronizadas na nuvem)</label>
+        <textarea id="txtModNotes" class="reader-notes-area" placeholder="Anote dúvidas, macetes próprios ou links das videoaulas que gostou...">${escapeHtml(detail.notes || "")}</textarea>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="btnSaveModNotes" class="btn btn-sm">Salvar anotações</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" id="btnBackToLastStep" class="btn btn-sm">${ICONS.arrowLeft}<span>Voltar à última etapa</span></button>
+            ${prevMod ? `<button type="button" id="btnPrevMod" class="btn btn-sm">Módulo anterior</button>` : ""}
+            ${nextMod ? `<button type="button" id="btnNextMod" class="btn btn-primary btn-sm"><span>Próxima aula</span>${ICONS.arrowRight}</button>` : ""}
+          </div>
+        </div>
+      </section>
+    </div>
+  `;
+}
+
+function renderFullTextSectionsHtml(detail, readSet, prevMod, nextMod) {
+  return `
+    ${detail.sections
+      .map((s) => {
+        const isRead = readSet.has(s.id);
+        return `
+      <section id="sec-${escapeHtml(s.id)}" class="editorial-section">
+        <div class="sec-head-row">
+          <h2>${escapeHtml(s.heading)}</h2>
+          <button type="button" class="btn-sec-read ${isRead ? "is-read" : ""}" data-toggle-sec-read="${escapeHtml(s.id)}">
+            ${ICONS.check}
+            <span>${isRead ? "Seção lida" : "Marcar como lida"}</span>
+          </button>
+        </div>
+
+        ${
+          s.easy_explanation
+            ? `<div class="easy-callout" data-hl-scope>
+                 <div class="easy-callout-title">${ICONS.lightbulb}<span>Em linguagem simples (Explicação facilitadora)</span></div>
+                 <div class="easy-callout-body">${renderMarkdown(s.easy_explanation).replace(/^<p>|<\/p>$/g, "")}</div>
+               </div>`
+            : ""
+        }
+
+        <div class="prose" data-hl-scope>${renderMarkdown(s.body_md)}</div>
+
+        ${
+          s.fundatec_trap
+            ? `<div class="trap-callout" data-hl-scope>
+                 <div class="trap-callout-title">${ICONS.alert}<span>Pegadinha clássica da FUNDATEC</span></div>
+                 <div>${renderMarkdown(s.fundatec_trap)}</div>
+               </div>`
+            : ""
+        }
+
+        ${
+          s.check_question && s.check_question.prompt
+            ? `<div class="check-card">
+                 <div class="check-card-head">
+                   <span class="check-card-label">${ICONS.sparkles}<span>Valide seu entendimento (Teste rápido de 10s)</span></span>
+                   <button type="button" class="btn btn-sm" data-toggle-check="${escapeHtml(s.id)}">Ver resposta explicada</button>
+                 </div>
+                 <div class="check-prompt">${renderMarkdown(s.check_question.prompt).replace(/^<p>|<\/p>$/g, "")}</div>
+                 <div id="chk-ans-${escapeHtml(s.id)}" class="check-answer hidden">
+                   ${renderMarkdown(s.check_question.answer).replace(/^<p>|<\/p>$/g, "")}
+                 </div>
+               </div>`
+            : ""
+        }
+      </section>`;
+      })
+      .join("")}
+
+    <section class="review-box" aria-label="Resumo rápido de véspera">
+      <h3>Revisão rápida de véspera</h3>
+      <ul>
+        ${detail.quick_review.map((pt) => `<li>${renderMarkdown(pt).replace(/^<p>|<\/p>$/g, "")}</li>`).join("")}
+      </ul>
+    </section>
+
+    <section class="reader-notes-box" aria-label="Anotações pessoais">
+      <label class="field-label" for="txtModNotes">Suas anotações pessoais deste módulo (sincronizadas na nuvem)</label>
+      <textarea id="txtModNotes" class="reader-notes-area" placeholder="Anote dúvidas, artigos que precisa reler ou links das videoaulas que gostou...">${escapeHtml(detail.notes || "")}</textarea>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button type="button" id="btnSaveModNotes" class="btn btn-sm">Salvar anotações</button>
+        <div style="display:flex;gap:8px;">
+          ${prevMod ? `<button type="button" id="btnPrevMod" class="btn btn-sm">${ICONS.arrowLeft}<span>Anterior</span></button>` : ""}
+          ${nextMod ? `<button type="button" id="btnNextMod" class="btn btn-primary btn-sm"><span>Próxima apostila</span>${ICONS.arrowRight}</button>` : ""}
+        </div>
+      </div>
+    </section>
+  `;
+}
+
 function renderApostilaFullReader(container) {
   hideHighlightBars();
+  cleanupSectionObserver();
   const { modules } = state.bootstrap;
   const detail = state.reader.moduleDetail;
 
@@ -1096,26 +1697,32 @@ function renderApostilaFullReader(container) {
   const highlights = detail.highlights || [];
   const glossary = detail.glossary || [];
   const mStats = detail.module_stats || { total: detail.questions_count, answered: 0, correct: 0, wrong: 0, accuracy_pct: 0 };
+  const styleMode = state.reader.studyStyle || "guided";
+  const deckCount = state.reader.moduleDeck?.totalUnique || buildModuleFlashcards(detail).length;
 
   container.innerHTML = `
-    <!-- Cabeçalho Colorido em Largura Total -->
-    <section class="reader-full-header ${detail.discipline}" aria-label="Cabeçalho da apostila">
+    <!-- Cabeçalho da Aula / Apostila -->
+    <section class="reader-full-header ${detail.discipline}" aria-label="Cabeçalho da aula">
       <div class="reader-toolbar-row">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <button type="button" id="btnBackToCatalog" class="btn btn-sm">
             ${ICONS.arrowLeft}
-            <span>Todas as apostilas</span>
+            <span>Todas as aulas</span>
           </button>
-          <span class="tag tag-${detail.discipline}">${escapeHtml(detail.discipline_label)}</span>
+          <span class="tag tag-${detail.discipline}">${DISC_LABELS[detail.discipline] || escapeHtml(detail.discipline_label)}</span>
           <span class="tag ${detail.priority === "Alta" ? "tag-warning" : "tag-neutral"}">Prioridade ${escapeHtml(detail.priority)}</span>
-          <span class="tag tag-neutral tabular">~${detail.estimated_minutes} min de leitura</span>
-          <span class="hl-hint-chip" title="Selecione qualquer trecho da apostila com o mouse para grifar em 4 cores">
-            ${ICONS.highlighter}
-            <span>Marca-texto ativo · Selecione texto para grifar</span>
-          </span>
+          <span class="tag tag-neutral tabular">~${detail.estimated_minutes} min</span>
         </div>
 
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          ${
+            glossary.length > 0
+              ? `<button type="button" id="btnToggleGlossary" class="btn btn-sm ${state.reader.showGlossary ? "btn-primary" : ""}">
+                   ${ICONS.globe}
+                   <span>Dicionário (${glossary.length})</span>
+                 </button>`
+              : ""
+          }
           <button type="button" id="btnFontMinus" class="btn btn-sm" aria-label="Diminuir fonte">A-</button>
           <button type="button" id="btnFontPlus" class="btn btn-sm" aria-label="Aumentar fonte">A+</button>
           <select id="selModStatus" class="field-select" style="min-height:36px;padding:4px 10px;font-size:0.84rem;" aria-label="Status de estudo da apostila">
@@ -1127,9 +1734,6 @@ function renderApostilaFullReader(container) {
             ${ICONS.timer}
             <span>Cronometrar</span>
           </button>
-          <button type="button" id="btnPracticeMod" class="btn btn-primary btn-sm">
-            <span>Praticar ${detail.questions_count} questões</span>
-          </button>
         </div>
       </div>
 
@@ -1138,135 +1742,98 @@ function renderApostilaFullReader(container) {
         <p class="reader-subtitle">${escapeHtml(detail.subtitle)}</p>
       </div>
 
-      <div class="reader-progress-strip">
-        <span class="tabular" style="font-size:0.84rem;font-weight:700;color:var(--text-secondary);">
-          Leitura: <strong style="color:var(--text-primary);">${readCount}/${detail.sections.length} seções (${readPct}%)</strong>
-        </span>
-        <div class="reader-progress-track" role="progressbar" aria-valuenow="${readPct}" aria-valuemin="0" aria-valuemax="100">
-          <div class="reader-progress-fill" style="width:${readPct}%"></div>
+      <!-- Seletor de 3 Modos de Estudo + Progresso -->
+      <div class="reader-mode-bar">
+        <div class="timer-mode-tabs" role="tablist" aria-label="Formato de estudo">
+          <button type="button" class="mode-tab ${styleMode === "guided" ? "active" : ""}" data-study-style="guided">
+            Aula Guiada
+          </button>
+          <button type="button" class="mode-tab ${styleMode === "flashcards" ? "active" : ""}" data-study-style="flashcards">
+            Cartões Rápidos (${deckCount})
+          </button>
+          <button type="button" class="mode-tab ${styleMode === "full" ? "active" : ""}" data-study-style="full">
+            Texto Completo
+          </button>
         </div>
-        <span class="tabular" style="font-size:0.84rem;font-weight:700;color:var(--text-secondary);">
-          Validação prática: <strong style="color:var(--text-primary);">${mStats.answered > 0 ? `${mStats.correct}/${mStats.answered} acertos (${mStats.accuracy_pct}%)` : `0/${mStats.total} respondidas`}</strong>
-        </span>
+
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          ${
+            styleMode !== "flashcards"
+              ? `<span class="hl-hint-chip" title="Selecione qualquer frase para destacar em 4 cores">
+                   ${ICONS.highlighter}
+                   <span>Selecione texto para grifar</span>
+                 </span>`
+              : ""
+          }
+          <span class="tabular" style="font-size:0.84rem;font-weight:700;color:var(--text-secondary);">
+            Etapas: <strong style="color:var(--text-primary);">${readCount}/${detail.sections.length} (${readPct}%)</strong>
+          </span>
+          <span class="tabular" style="font-size:0.84rem;font-weight:700;color:var(--text-secondary);">
+            Prática: <strong style="color:var(--text-primary);">${mStats.answered > 0 ? `${mStats.correct}/${mStats.answered} (${mStats.accuracy_pct}%)` : `0/${mStats.total}`}</strong>
+          </span>
+        </div>
       </div>
+
+      ${
+        styleMode === "guided"
+          ? `<nav class="lesson-stepper" aria-label="Etapas da aula guiada">
+               ${detail.sections
+                 .map((s, idx) => {
+                   const isDone = readSet.has(s.id);
+                   const isActive = state.reader.activeStepIndex === idx;
+                   return `
+                     <button type="button" class="step-pill ${isActive ? "active" : ""} ${isDone ? "done" : ""}" data-lesson-step="${idx}" title="${escapeHtml(s.heading)}">
+                       ${isDone ? ICONS.check : `<span class="step-pill-num">${idx + 1}</span>`}
+                       <span class="step-pill-text">${escapeHtml(cleanStepShortTitle(s.heading))}</span>
+                     </button>
+                   `;
+                 })
+                 .join("")}
+               <button type="button" class="step-pill ${state.reader.activeStepIndex === detail.sections.length ? "active" : ""}" data-lesson-step="${detail.sections.length}">
+                 ${ICONS.sparkles}
+                 <span>Resumo & Notas</span>
+               </button>
+             </nav>`
+          : ""
+      }
     </section>
 
-    <!-- Corpo Largo (Conteúdo Principal Amplo + Sumário & Marca-Texto Lateral) -->
+    ${renderGlossaryDrawerHtml(detail)}
+
+    ${
+      styleMode === "flashcards"
+        ? `<section id="moduleFlashcardSlot" aria-label="Cartões rápidos do módulo"></section>`
+        : `
+    <!-- Corpo Principal + Barra Lateral Contextual -->
     <div class="reader-full-body">
-      <article id="readerArticleMain" class="reader-article-main" aria-label="Texto completo da apostila">
+      <article id="readerArticleMain" class="reader-article-main" aria-label="Conteúdo da aula">
         ${
-          glossary.length > 0
-            ? `<details class="glossary-panel" ${detail.discipline === "ti" ? "open" : ""}>
-                 <summary class="glossary-summary">
-                   <span style="display:inline-flex;align-items:center;gap:8px;">
-                     ${ICONS.globe}
-                     <span>Dicionário Rápido ${detail.discipline === "ti" ? "(Inglês ↔ Português)" : "(Termos-Chave em Português Claro)"}</span>
-                   </span>
-                   <span class="tag tag-neutral tabular">${glossary.length} termos</span>
-                 </summary>
-                 <div class="glossary-grid">
-                   ${glossary
-                     .map(
-                       (g) => `
-                     <div class="glossary-item">
-                       <div class="glossary-term-line">
-                         <span class="glossary-term">${escapeHtml(g.term)}</span>
-                         <span style="color:var(--text-muted);">→</span>
-                         <span class="glossary-pt">${escapeHtml(g.pt)}</span>
-                       </div>
-                       <div class="glossary-meaning">${escapeHtml(g.meaning)}</div>
-                     </div>`
-                     )
-                     .join("")}
-                 </div>
-               </details>`
-            : ""
+          styleMode === "guided"
+            ? state.reader.activeStepIndex < detail.sections.length
+              ? renderGuidedStepHtml(detail, state.reader.activeStepIndex, readSet)
+              : renderGuidedSummaryHtml(detail, prevMod, nextMod)
+            : renderFullTextSectionsHtml(detail, readSet, prevMod, nextMod)
         }
-
-        ${detail.sections
-          .map((s) => {
-            const isRead = readSet.has(s.id);
-            return `
-          <section id="sec-${escapeHtml(s.id)}" class="editorial-section">
-            <div class="sec-head-row">
-              <h2>${escapeHtml(s.heading)}</h2>
-              <button type="button" class="btn-sec-read ${isRead ? "is-read" : ""}" data-toggle-sec-read="${escapeHtml(s.id)}">
-                ${ICONS.check}
-                <span>${isRead ? "Seção lida" : "Marcar como lida"}</span>
-              </button>
-            </div>
-
-            ${
-              s.easy_explanation
-                ? `<div class="easy-callout" data-hl-scope>
-                     <div class="easy-callout-title">${ICONS.lightbulb}<span>Em linguagem simples (Explicação facilitadora)</span></div>
-                     <div class="easy-callout-body">${renderMarkdown(s.easy_explanation).replace(/^<p>|<\/p>$/g, "")}</div>
-                   </div>`
-                : ""
-            }
-
-            <div class="prose" data-hl-scope>${renderMarkdown(s.body_md)}</div>
-
-            ${
-              s.fundatec_trap
-                ? `<div class="trap-callout" data-hl-scope>
-                     <div class="trap-callout-title">${ICONS.alert}<span>Pegadinha clássica da FUNDATEC</span></div>
-                     <div>${renderMarkdown(s.fundatec_trap)}</div>
-                   </div>`
-                : ""
-            }
-
-            ${
-              s.check_question && s.check_question.prompt
-                ? `<div class="check-card">
-                     <div class="check-card-head">
-                       <span class="check-card-label">${ICONS.sparkles}<span>Valide seu entendimento (Teste rápido de 10s)</span></span>
-                       <button type="button" class="btn btn-sm" data-toggle-check="${escapeHtml(s.id)}">Ver resposta explicada</button>
-                     </div>
-                     <div class="check-prompt">${renderMarkdown(s.check_question.prompt).replace(/^<p>|<\/p>$/g, "")}</div>
-                     <div id="chk-ans-${escapeHtml(s.id)}" class="check-answer hidden">
-                       ${renderMarkdown(s.check_question.answer).replace(/^<p>|<\/p>$/g, "")}
-                     </div>
-                   </div>`
-                : ""
-            }
-          </section>`;
-          })
-          .join("")}
-
-        <section class="review-box" aria-label="Resumo rápido de véspera">
-          <h3>Revisão rápida de véspera</h3>
-          <ul>
-            ${detail.quick_review.map((pt) => `<li>${renderMarkdown(pt).replace(/^<p>|<\/p>$/g, "")}</li>`).join("")}
-          </ul>
-        </section>
-
-        <section class="reader-notes-box" aria-label="Anotações pessoais">
-          <label class="field-label" for="txtModNotes">Suas anotações pessoais deste módulo (sincronizadas na nuvem)</label>
-          <textarea id="txtModNotes" class="reader-notes-area" placeholder="Anote dúvidas, artigos que precisa reler ou links das videoaulas que gostou...">${escapeHtml(detail.notes || "")}</textarea>
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <button type="button" id="btnSaveModNotes" class="btn btn-sm">Salvar anotações</button>
-            <div style="display:flex;gap:8px;">
-              ${prevMod ? `<button type="button" id="btnPrevMod" class="btn btn-sm">${ICONS.arrowLeft}<span>Anterior</span></button>` : ""}
-              ${nextMod ? `<button type="button" id="btnNextMod" class="btn btn-primary btn-sm"><span>Próxima apostila</span>${ICONS.arrowRight}</button>` : ""}
-            </div>
-          </div>
-        </section>
       </article>
 
-      <!-- Sumário Lateral + Marca-Textos + Validação -->
-      <aside class="reader-aside-toc" aria-label="Navegação interna e marca-textos da apostila">
+      <aside class="reader-aside-toc" aria-label="Roteiro, marca-textos e desempenho">
         <div class="toc-panel">
-          <div class="toc-panel-title">Neste módulo (${readCount}/${detail.sections.length})</div>
+          <div class="toc-panel-title">Roteiro da aula (${readCount}/${detail.sections.length})</div>
           ${detail.sections
-            .map(
-              (s) => `
-            <a class="toc-link" href="#sec-${escapeHtml(s.id)}">
-              <span class="toc-link-row">
-                <span class="toc-read-dot ${readSet.has(s.id) ? "done" : ""}"></span>
-                <span>${escapeHtml(s.heading)}</span>
-              </span>
-            </a>`
+            .map((s, idx) =>
+              styleMode === "guided"
+                ? `<button type="button" class="toc-link ${state.reader.activeStepIndex === idx ? "active" : ""}" style="width:100%;border:none;background:${state.reader.activeStepIndex === idx ? "var(--primary-tint)" : "transparent"};color:${state.reader.activeStepIndex === idx ? "var(--primary-fg)" : "var(--text-secondary)"};text-align:left;" data-lesson-step="${idx}">
+                     <span class="toc-link-row">
+                       <span class="toc-read-dot ${readSet.has(s.id) ? "done" : ""}"></span>
+                       <span>${escapeHtml(s.heading)}</span>
+                     </span>
+                   </button>`
+                : `<a class="toc-link" href="#sec-${escapeHtml(s.id)}">
+                     <span class="toc-link-row">
+                       <span class="toc-read-dot ${readSet.has(s.id) ? "done" : ""}"></span>
+                       <span>${escapeHtml(s.heading)}</span>
+                     </span>
+                   </a>`
             )
             .join("")}
         </div>
@@ -1275,14 +1842,14 @@ function renderApostilaFullReader(container) {
           <div class="toc-panel-title">Meus Marca-Textos (${highlights.length})</div>
           ${
             highlights.length === 0
-              ? `<p style="font-size:0.82rem;color:var(--text-muted);line-height:1.5;">Selecione qualquer frase da apostila para grifar em amarelo, verde, azul ou rosa. Suas marcações ficam salvas na nuvem.</p>`
+              ? `<p style="font-size:0.82rem;color:var(--text-muted);line-height:1.5;">Selecione qualquer frase do texto para destacar em amarelo, verde, azul ou rosa. Fica salvo na nuvem.</p>`
               : `<div class="hl-sidebar-list">
                    ${highlights
                      .map(
                        (hl) => `
                      <div class="hl-sidebar-item">
                        <span class="hl-item-dot ${escapeHtml(hl.color)}"></span>
-                       <button type="button" class="hl-jump-btn" data-jump-hl="${hl.id}" title="Ir para este destaque">“${escapeHtml(hl.quote.length > 96 ? hl.quote.slice(0, 96) + "…" : hl.quote)}”</button>
+                       <button type="button" class="hl-jump-btn" data-jump-hl="${hl.id}" data-jump-hl-sec="${escapeHtml(hl.section_id)}" title="Ir para este destaque">“${escapeHtml(hl.quote.length > 96 ? hl.quote.slice(0, 96) + "…" : hl.quote)}”</button>
                        <button type="button" class="hl-del-mini" data-del-hl="${hl.id}" aria-label="Remover marcação">${ICONS.trash}</button>
                      </div>`
                      )
@@ -1301,13 +1868,13 @@ function renderApostilaFullReader(container) {
             ${mStats.correct} acertos · ${mStats.wrong} erros · ${Math.max(0, mStats.total - mStats.answered)} pendentes
           </div>
           <button type="button" id="btnSidePracticeMod" class="btn btn-primary btn-sm" style="width:100%;margin-top:4px;">
-            <span>${mStats.wrong > 0 ? `Revisar ${mStats.wrong} erro(s) do módulo` : `Testar com ${detail.questions_count} questões`}</span>
+            <span>${mStats.wrong > 0 ? `Revisar ${mStats.wrong} erro(s)` : `Banco completo (${detail.questions_count}q)`}</span>
           </button>
         </div>
 
         <div class="toc-panel">
-          <div class="toc-panel-title">Trocar rápido de apostila</div>
-          <select id="selQuickSwitchMod" class="field-select" style="min-height:38px;font-size:0.84rem;" aria-label="Ir para outra apostila">
+          <div class="toc-panel-title">Trocar rápido de módulo</div>
+          <select id="selQuickSwitchMod" class="field-select" style="min-height:38px;font-size:0.84rem;" aria-label="Ir para outra aula">
             ${modules
               .map(
                 (m) =>
@@ -1317,14 +1884,97 @@ function renderApostilaFullReader(container) {
           </select>
         </div>
       </aside>
-    </div>
+    </div>`
+    }
   `;
 
-  // Aplica marca-textos salvos inline sobre o artigo renderizado
+  // Bindings comuns do cabeçalho
+  document.getElementById("btnBackToCatalog")?.addEventListener("click", () => {
+    cleanupSectionObserver();
+    hideHighlightBars();
+    state.reader.mode = "catalog";
+    syncChrome();
+    window.scrollTo({ top: 0, behavior: "instant" });
+    renderView();
+  });
+
+  document.getElementById("btnToggleGlossary")?.addEventListener("click", () => {
+    state.reader.showGlossary = !state.reader.showGlossary;
+    renderView();
+    if (state.reader.showGlossary) document.getElementById("glossarySearchInput")?.focus();
+  });
+
+  document.getElementById("btnCloseGlossary")?.addEventListener("click", () => {
+    state.reader.showGlossary = false;
+    renderView();
+  });
+
+  document.getElementById("glossarySearchInput")?.addEventListener("input", (e) => {
+    state.reader.glossaryQuery = e.target.value;
+    renderView();
+    const inp = document.getElementById("glossarySearchInput");
+    if (inp) {
+      inp.focus();
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    }
+  });
+
+  container.querySelectorAll("[data-study-style]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.reader.studyStyle = btn.dataset.studyStyle;
+      hideHighlightBars();
+      renderView();
+    });
+  });
+
+  document.getElementById("btnFontMinus")?.addEventListener("click", () => adjustReaderFont(-1));
+  document.getElementById("btnFontPlus")?.addEventListener("click", () => adjustReaderFont(1));
+
+  document.getElementById("selModStatus")?.addEventListener("change", async (e) => {
+    const status = e.target.value;
+    const res = await dataClient.updateModuleProgress(detail.id, { status });
+    detail.status = status;
+    const summaryItem = state.bootstrap.modules.find((m) => m.id === detail.id);
+    if (summaryItem) summaryItem.status = status;
+    state.bootstrap.analytics = res.analytics;
+    syncChrome();
+    showToast(`Módulo marcado como "${STATUS_LABELS[status]}".`);
+  });
+
+  document.getElementById("btnStartTimerMod")?.addEventListener("click", () => {
+    state.timer.discipline = detail.discipline;
+    state.timer.moduleId = detail.id;
+    startStudyTimer();
+    showToast(`Cronômetro iniciado para "${detail.title}".`);
+  });
+
+  // Se estiver na aba Cartões Rápidos do módulo
+  if (styleMode === "flashcards") {
+    if (!state.reader.moduleDeck) {
+      state.reader.moduleDeck = createDeckState(buildModuleFlashcards(detail));
+    }
+    const slot = document.getElementById("moduleFlashcardSlot");
+    if (slot) {
+      renderFlashcardDeck(slot, state.reader.moduleDeck, {
+        title: `Cartões Rápidos · ${detail.title}`,
+        showModuleLink: false,
+        onBackAction: {
+          label: "Voltar para Aula Guiada",
+          run: () => {
+            state.reader.studyStyle = "guided";
+            renderView();
+          },
+        },
+        onResetSource: () => buildModuleFlashcards(detail),
+      });
+    }
+    return;
+  }
+
+  // Aplica marca-textos salvos inline sobre o artigo renderizado (funciona em Aula Guiada e Texto Completo!)
   const articleEl = document.getElementById("readerArticleMain");
   applyHighlightsToArticle(articleEl, highlights);
 
-  // Seleção de texto -> barra flutuante de marca-texto
   const handleSelection = () => {
     const sel = window.getSelection();
     const ctx = extractSelectionContext(sel, articleEl);
@@ -1341,7 +1991,6 @@ function renderApostilaFullReader(container) {
   articleEl?.addEventListener("mouseup", () => setTimeout(handleSelection, 10));
   articleEl?.addEventListener("touchend", () => setTimeout(handleSelection, 40));
 
-  // Clique em marcação já existente -> popover para trocar cor ou remover
   articleEl?.addEventListener("click", (e) => {
     const mark = e.target.closest("mark.hl-mark");
     if (!mark) {
@@ -1358,55 +2007,184 @@ function renderApostilaFullReader(container) {
     positionFloatingBar(document.getElementById("hlEditPopover"), mark.getBoundingClientRect());
   });
 
-  // Botões "Marcar como lida" por seção
-  container.querySelectorAll("[data-toggle-sec-read]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const secId = btn.dataset.toggleSecRead;
-      const curSet = new Set(detail.read_sections || []);
-      if (curSet.has(secId)) curSet.delete(secId);
-      else curSet.add(secId);
-      const nextList = Array.from(curSet);
-      let nextStatus = detail.status || "pending";
-      if (nextList.length === detail.sections.length && nextStatus !== "reviewed") nextStatus = "completed";
-      else if (nextList.length > 0 && nextStatus === "pending") nextStatus = "in_progress";
+  // Navegação do Stepper (Aula Guiada)
+  container.querySelectorAll("[data-lesson-step]").forEach((btn) => {
+    btn.addEventListener("click", () => goToLessonStep(Number(btn.dataset.lessonStep)));
+  });
 
-      const res = await dataClient.updateModuleProgress(detail.id, {
-        status: nextStatus,
-        read_sections: nextList,
-      });
-      detail.read_sections = res.progress.read_sections || nextList;
-      detail.status = res.progress.status || nextStatus;
+  // Pílulas de sub-tópico (Aula Guiada)
+  container.querySelectorAll("[data-pick-pill]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.reader.activePillIndex = Number(btn.dataset.pickPill);
+      hideHighlightBars();
+      renderView();
+    });
+  });
+
+  document.getElementById("btnPrevPill")?.addEventListener("click", () => {
+    if (state.reader.activePillIndex > 0) {
+      state.reader.activePillIndex -= 1;
+      hideHighlightBars();
+      renderView();
+    }
+  });
+
+  document.getElementById("btnNextPill")?.addEventListener("click", () => {
+    state.reader.activePillIndex += 1;
+    hideHighlightBars();
+    renderView();
+  });
+
+  document.getElementById("btnToggleAllPills")?.addEventListener("click", () => {
+    state.reader.showAllPills = !state.reader.showAllPills;
+    hideHighlightBars();
+    renderView();
+  });
+
+  // Questão prática embutida na etapa (Aula Guiada)
+  container.querySelectorAll("[data-inline-q]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.reader.inlineQuizIndex = Number(btn.dataset.inlineQ);
+      state.reader.inlineSelected = null;
+      state.reader.inlineFeedback = null;
+      renderView();
+    });
+  });
+
+  container.querySelectorAll("[data-inline-opt]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (state.reader.inlineFeedback) return;
+      state.reader.inlineSelected = btn.dataset.inlineOpt;
+      renderView();
+    });
+  });
+
+  document.getElementById("btnSubmitInlineQ")?.addEventListener("click", async () => {
+    const stepQuestions = getQuestionsForStep(detail, state.reader.activeStepIndex);
+    const activeQ = stepQuestions[state.reader.inlineQuizIndex];
+    if (!activeQ || !state.reader.inlineSelected || state.reader.inlineFeedback) return;
+    try {
+      const res = await dataClient.answerQuestion(activeQ.id, state.reader.inlineSelected);
+      state.reader.inlineFeedback = res;
+      activeQ.last_attempt = {
+        selected_option: res.selected_option,
+        is_correct: res.is_correct,
+        answered_at: res.attempt.answered_at,
+      };
+      recomputeModuleStats(detail);
+      state.bootstrap.analytics = res.analytics;
+      syncChrome();
+      renderView();
+    } catch (err) {
+      showToast(`Erro ao registrar resposta: ${err.message}`);
+    }
+  });
+
+  document.getElementById("btnNextInlineQ")?.addEventListener("click", () => {
+    state.reader.inlineQuizIndex += 1;
+    state.reader.inlineSelected = null;
+    state.reader.inlineFeedback = null;
+    renderView();
+  });
+
+  document.getElementById("btnRetryInlineQ")?.addEventListener("click", () => {
+    state.reader.inlineSelected = null;
+    state.reader.inlineFeedback = null;
+    renderView();
+  });
+
+  // Botões de navegação entre etapas (Aula Guiada)
+  document.getElementById("btnPrevLessonStep")?.addEventListener("click", () => {
+    goToLessonStep(state.reader.activeStepIndex - 1);
+  });
+
+  document.getElementById("btnCompleteAndNextStep")?.addEventListener("click", () => {
+    const sec = detail.sections[state.reader.activeStepIndex];
+    const nextIdx = state.reader.activeStepIndex + 1;
+    if (sec) {
+      // Atualização otimista imediata (0ms) + sincronização assíncrona com o Neon
+      const curSet = new Set(detail.read_sections || []);
+      curSet.add(sec.id);
+      detail.read_sections = Array.from(curSet);
+      if (detail.read_sections.length === detail.sections.length && detail.status !== "reviewed") {
+        detail.status = "completed";
+      } else if (detail.status === "pending") {
+        detail.status = "in_progress";
+      }
       const sumItem = state.bootstrap.modules.find((m) => m.id === detail.id);
       if (sumItem) {
         sumItem.status = detail.status;
         sumItem.read_sections_count = detail.read_sections.length;
       }
-      state.bootstrap.analytics = res.analytics;
-      syncChrome();
+      toggleSectionRead(detail, sec.id, true).catch(() => {});
+    }
+    showToast(nextIdx >= detail.sections.length ? "Etapas concluídas! Confira o resumo de véspera." : "Etapa concluída! Avançando...");
+    goToLessonStep(nextIdx);
+  });
+
+  document.getElementById("btnBackToLastStep")?.addEventListener("click", () => {
+    goToLessonStep(Math.max(0, detail.sections.length - 1));
+  });
+
+  document.getElementById("btnSummaryGoCards")?.addEventListener("click", () => {
+    state.reader.studyStyle = "flashcards";
+    renderView();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+
+  document.getElementById("btnSummaryPracticeAll")?.addEventListener("click", async () => {
+    state.qbank.discipline = detail.discipline;
+    state.qbank.moduleId = detail.id;
+    state.qbank.status = "all";
+    state.qbank.difficulty = "all";
+    state.qbank.searchQuery = "";
+    state.qbank.items = [];
+    await navigateTo("questoes");
+  });
+
+  // Botões "Marcar como lida"
+  container.querySelectorAll("[data-toggle-sec-read]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await toggleSectionRead(detail, btn.dataset.toggleSecRead);
       renderView();
     });
   });
 
-  // Mini-checagem de 10s (revelar resposta)
+  // Mini-checagem de 10s
   container.querySelectorAll("[data-toggle-check]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.dataset.toggleCheck;
       const ans = document.getElementById(`chk-ans-${id}`);
       if (!ans) return;
       const isHidden = ans.classList.toggle("hidden");
-      btn.textContent = isHidden ? "Ver resposta explicada" : "Ocultar resposta";
+      btn.textContent = isHidden ? "Revelar resposta explicada" : "Ocultar resposta";
     });
   });
 
-  // Saltar para destaque ou excluir na barra lateral
+  // Saltar para destaque (suporta Aula Guiada trocando etapa/pílula automaticamente!)
   container.querySelectorAll("[data-jump-hl]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const hlId = btn.dataset.jumpHl;
-      const mark = articleEl?.querySelector(`mark.hl-mark[data-hl-id="${hlId}"]`);
-      if (mark) {
-        mark.scrollIntoView({ behavior: "smooth", block: "center" });
-        mark.classList.add("hl-pulse");
-        setTimeout(() => mark.classList.remove("hl-pulse"), 1500);
+      const hlSecId = btn.dataset.jumpHlSec;
+      const focusMark = () => {
+        const mark = document.getElementById("readerArticleMain")?.querySelector(`mark.hl-mark[data-hl-id="${hlId}"]`);
+        if (mark) {
+          mark.scrollIntoView({ behavior: "smooth", block: "center" });
+          mark.classList.add("hl-pulse");
+          setTimeout(() => mark.classList.remove("hl-pulse"), 1500);
+          return true;
+        }
+        return false;
+      };
+      if (focusMark()) return;
+      if (styleMode === "guided" && hlSecId) {
+        const targetIdx = detail.sections.findIndex((s) => s.id === hlSecId);
+        if (targetIdx >= 0) {
+          state.reader.activeStepIndex = targetIdx;
+          state.reader.showAllPills = true;
+          renderView();
+          requestAnimationFrame(focusMark);
+        }
       }
     });
   });
@@ -1431,15 +2209,6 @@ function renderApostilaFullReader(container) {
     await navigateTo("questoes");
   });
 
-  document.getElementById("btnBackToCatalog")?.addEventListener("click", () => {
-    cleanupSectionObserver();
-    hideHighlightBars();
-    state.reader.mode = "catalog";
-    syncChrome();
-    window.scrollTo({ top: 0, behavior: "instant" });
-    renderView();
-  });
-
   document.getElementById("selQuickSwitchMod")?.addEventListener("change", (e) => {
     openApostilaFullPage(e.target.value);
   });
@@ -1457,20 +2226,6 @@ function renderApostilaFullReader(container) {
     });
   });
 
-  document.getElementById("btnFontMinus")?.addEventListener("click", () => adjustReaderFont(-1));
-  document.getElementById("btnFontPlus")?.addEventListener("click", () => adjustReaderFont(1));
-
-  document.getElementById("selModStatus")?.addEventListener("change", async (e) => {
-    const status = e.target.value;
-    const res = await dataClient.updateModuleProgress(detail.id, { status });
-    detail.status = status;
-    const summaryItem = state.bootstrap.modules.find((m) => m.id === detail.id);
-    if (summaryItem) summaryItem.status = status;
-    state.bootstrap.analytics = res.analytics;
-    syncChrome();
-    showToast(`Apostila marcada como "${STATUS_LABELS[status]}".`);
-  });
-
   document.getElementById("btnSaveModNotes")?.addEventListener("click", async () => {
     const notes = document.getElementById("txtModNotes")?.value || "";
     const res = await dataClient.updateModuleProgress(detail.id, { status: detail.status || "in_progress", notes });
@@ -1479,70 +2234,54 @@ function renderApostilaFullReader(container) {
     showToast("Anotações salvas na nuvem.");
   });
 
-  document.getElementById("btnStartTimerMod")?.addEventListener("click", () => {
-    state.timer.discipline = detail.discipline;
-    state.timer.moduleId = detail.id;
-    startStudyTimer();
-    showToast(`Cronômetro iniciado para "${detail.title}".`);
-  });
-
-  document.getElementById("btnPracticeMod")?.addEventListener("click", async () => {
-    state.qbank.discipline = detail.discipline;
-    state.qbank.moduleId = detail.id;
-    state.qbank.status = "all";
-    state.qbank.difficulty = "all";
-    state.qbank.searchQuery = "";
-    state.qbank.items = [];
-    await navigateTo("questoes");
-  });
-
   document.getElementById("btnPrevMod")?.addEventListener("click", () => prevMod && openApostilaFullPage(prevMod.id));
   document.getElementById("btnNextMod")?.addEventListener("click", () => nextMod && openApostilaFullPage(nextMod.id));
 
-  // Rastreia a seção atual durante a leitura para o botão "Continuar de onde parei"
-  cleanupSectionObserver();
-  const sectionMap = Object.fromEntries(detail.sections.map((s) => [`sec-${s.id}`, s]));
-  container.querySelectorAll(".toc-link").forEach((link) => {
-    link.addEventListener("click", () => {
-      const targetKey = (link.getAttribute("href") || "").replace(/^#/, "");
-      const sec = sectionMap[targetKey];
-      if (sec) {
-        saveLastActivity({
-          type: "module",
-          module_id: detail.id,
-          module_title: detail.title,
-          discipline: detail.discipline,
-          section_id: sec.id,
-          section_heading: sec.heading,
-        });
-      }
-    });
-  });
-
-  if (typeof IntersectionObserver !== "undefined") {
-    _sectionObserver = new IntersectionObserver(
-      (entries) => {
-        const visible = entries.find((entry) => entry.isIntersecting);
-        if (!visible) return;
-        const sec = sectionMap[visible.target.id];
-        if (!sec) return;
-        const cur = state.bootstrap?.analytics?.settings?.last_activity;
-        if (cur && cur.type === "module" && cur.module_id === detail.id && cur.section_id === sec.id) return;
-        saveLastActivity(
-          {
+  // Observer de leitura somente no modo Texto Completo
+  if (styleMode === "full") {
+    const sectionMap = Object.fromEntries(detail.sections.map((s) => [`sec-${s.id}`, s]));
+    container.querySelectorAll("a.toc-link").forEach((link) => {
+      link.addEventListener("click", () => {
+        const targetKey = (link.getAttribute("href") || "").replace(/^#/, "");
+        const sec = sectionMap[targetKey];
+        if (sec) {
+          saveLastActivity({
             type: "module",
             module_id: detail.id,
             module_title: detail.title,
             discipline: detail.discipline,
             section_id: sec.id,
             section_heading: sec.heading,
-          },
-          { debounceMs: 1200 }
-        );
-      },
-      { rootMargin: "-15% 0px -65% 0px", threshold: 0.05 }
-    );
-    container.querySelectorAll(".editorial-section").forEach((el) => _sectionObserver.observe(el));
+          });
+        }
+      });
+    });
+
+    if (typeof IntersectionObserver !== "undefined") {
+      _sectionObserver = new IntersectionObserver(
+        (entries) => {
+          const visible = entries.find((entry) => entry.isIntersecting);
+          if (!visible) return;
+          const sec = sectionMap[visible.target.id];
+          if (!sec) return;
+          const cur = state.bootstrap?.analytics?.settings?.last_activity;
+          if (cur && cur.type === "module" && cur.module_id === detail.id && cur.section_id === sec.id) return;
+          saveLastActivity(
+            {
+              type: "module",
+              module_id: detail.id,
+              module_title: detail.title,
+              discipline: detail.discipline,
+              section_id: sec.id,
+              section_heading: sec.heading,
+            },
+            { debounceMs: 1200 }
+          );
+        },
+        { rootMargin: "-15% 0px -65% 0px", threshold: 0.05 }
+      );
+      container.querySelectorAll(".editorial-section").forEach((el) => _sectionObserver.observe(el));
+    }
   }
 }
 
@@ -1552,6 +2291,309 @@ async function adjustReaderFont(delta) {
   state.bootstrap.analytics.settings.reader_font_size = next;
   applyReaderFontSize(next);
   await dataClient.patchSettings({ reader_font_size: Math.round(next) });
+}
+
+/* ==========================================================================
+   VIEW 2B: CARTÕES RÁPIDOS (FLASHCARDS DE REVISÃO ATIVA — 231 CARTÕES)
+   ========================================================================== */
+
+function shuffleArray(list) {
+  const arr = list.slice();
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function getFilteredStandaloneFlashcards() {
+  const fc = state.flashcards;
+  return fc.allItems.filter((c) => {
+    if (fc.filterDiscipline !== "all" && c.discipline !== fc.filterDiscipline) return false;
+    if (fc.filterKind !== "all" && c.kind !== fc.filterKind) return false;
+    if (fc.filterModuleId !== "all" && c.module_id !== fc.filterModuleId) return false;
+    return true;
+  });
+}
+
+function rebuildStandaloneDeck() {
+  state.flashcards.deck = createDeckState(getFilteredStandaloneFlashcards());
+}
+
+async function loadAllFlashcards() {
+  state.flashcards.loading = true;
+  if (state.view === "flashcards") renderView();
+  try {
+    const res = await dataClient.getFlashcards();
+    state.flashcards.allItems = res.items || [];
+    state.flashcards.loaded = true;
+    rebuildStandaloneDeck();
+  } catch (err) {
+    showToast(`Erro ao carregar cartões rápidos: ${err.message}`);
+  } finally {
+    state.flashcards.loading = false;
+    if (state.view === "flashcards") renderView();
+  }
+}
+
+function getActiveFlashcardDeck() {
+  if (state.view === "flashcards") return state.flashcards.deck;
+  if (state.view === "apostilas" && state.reader.mode === "article" && state.reader.studyStyle === "flashcards") {
+    return state.reader.moduleDeck;
+  }
+  return null;
+}
+
+function rateFlashcard(deck, mastered) {
+  if (!deck || deck.index >= deck.queue.length) return;
+  const current = deck.queue[deck.index];
+  if (mastered) {
+    deck.masteredIds.add(current.id);
+  } else {
+    deck.reviewAgainCount += 1;
+    // Reinsere o cartão 3 posições à frente (revisão espaçada na mesma sessão!)
+    const insertAt = Math.min(deck.queue.length, deck.index + 4);
+    deck.queue.splice(insertAt, 0, current);
+  }
+  deck.index += 1;
+  deck.flipped = false;
+  renderView();
+}
+
+function renderFlashcardDeck(container, deck, opts = {}) {
+  if (!deck || deck.totalUnique === 0) {
+    container.innerHTML = `
+      <section class="panel empty-state">
+        <h3>Nenhum cartão neste filtro</h3>
+        <p>Troque o filtro de disciplina, tipo ou módulo para estudar com os Cartões Rápidos.</p>
+      </section>
+    `;
+    return;
+  }
+
+  const masteredCount = deck.masteredIds.size;
+  const pct = Math.round((masteredCount / Math.max(1, deck.totalUnique)) * 100);
+  const finished = deck.index >= deck.queue.length;
+  const card = finished ? null : deck.queue[deck.index];
+  const remaining = Math.max(0, deck.queue.length - deck.index);
+
+  container.innerHTML = `
+    <div class="fc-shell">
+      <div class="fc-progress-bar-row">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span class="tag tag-success tabular">Dominados: ${masteredCount} / ${deck.totalUnique} (${pct}%)</span>
+          ${!finished ? `<span class="tag tag-neutral tabular">Na fila: ${remaining}</span>` : ""}
+          ${deck.reviewAgainCount > 0 ? `<span class="tag tag-warning tabular">Reforços: ${deck.reviewAgainCount}</span>` : ""}
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="btnFcShuffle" class="btn btn-sm">${ICONS.shuffle}<span>Embaralhar</span></button>
+          <button type="button" id="btnFcRestart" class="btn btn-sm">${ICONS.reset}<span>Reiniciar</span></button>
+          ${opts.onBackAction ? `<button type="button" id="btnFcBackAction" class="btn btn-sm">${ICONS.arrowLeft}<span>${escapeHtml(opts.onBackAction.label)}</span></button>` : ""}
+        </div>
+      </div>
+
+      <div class="fc-progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+        <div class="reader-progress-fill" style="width:${pct}%"></div>
+      </div>
+
+      ${
+        finished
+          ? `<section class="panel" style="text-align:center;padding:36px 24px;display:flex;flex-direction:column;align-items:center;gap:14px;">
+               <span class="tag tag-success" style="font-size:0.88rem;padding:6px 14px;">Sessão concluída!</span>
+               <h2 style="font-size:1.55rem;">Você revisou todos os ${deck.totalUnique} cartões!</h2>
+               <p style="color:var(--text-secondary);max-width:52ch;">
+                 A repetição ativa é a forma mais rápida de fixar termos técnicos, artigos de lei e regras de português para o dia da prova.
+               </p>
+               <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px;">
+                 <button type="button" id="btnFcDoneReplay" class="btn btn-primary">${ICONS.shuffle}<span>Embaralhar e revisar de novo</span></button>
+                 <button type="button" id="btnFcDoneGoQuestions" class="btn">Ir para Questões FUNDATEC</button>
+               </div>
+             </section>`
+          : `<div id="fcCardStage" class="fc-stage ${deck.flipped ? "is-flipped" : ""}" role="button" tabindex="0" aria-label="${deck.flipped ? "Verso do cartão com a resposta" : "Frente do cartão — clique ou pressione Espaço para virar"}">
+               <div class="fc-meta-row">
+                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                   <span class="tag tag-${card.discipline}">${DISC_LABELS[card.discipline] || card.discipline}</span>
+                   <span class="tag tag-neutral">${escapeHtml(card.kind)}</span>
+                 </div>
+                 <span class="tag ${deck.flipped ? "tag-success" : "tag-neutral"}">${deck.flipped ? "Resposta" : "Pergunta / Termo"}</span>
+               </div>
+
+               <div class="fc-body">
+                 ${
+                   !deck.flipped
+                     ? `<div class="fc-front-text">${renderMarkdown(card.front).replace(/^<p>|<\/p>$/g, "")}</div>
+                        <div class="fc-hint">${escapeHtml(card.hint || card.module_title)}</div>`
+                     : `<div style="font-size:0.84rem;font-weight:700;color:var(--text-muted);">${renderMarkdown(card.front).replace(/^<p>|<\/p>$/g, "")}</div>
+                        <div class="fc-back-title">${escapeHtml(card.back_title)}</div>
+                        <div class="fc-back-body">${renderMarkdown(card.back_body).replace(/^<p>|<\/p>$/g, "")}</div>`
+                 }
+               </div>
+
+               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:14px;">
+                 <span style="font-size:0.82rem;font-weight:700;color:var(--text-muted);">
+                   ${deck.flipped ? "Avalie abaixo: 1 (Revisar de novo) · 2 (Já domino!)" : "Clique no cartão ou aperte Espaço para revelar"}
+                 </span>
+                 ${
+                   opts.showModuleLink
+                     ? `<button type="button" id="btnFcOpenMod" class="btn btn-ghost btn-sm" style="color:var(--primary);min-height:32px;padding:4px 10px;">
+                          ${ICONS.book}
+                          <span>Abrir aula</span>
+                        </button>`
+                     : `<span style="font-size:0.8rem;color:var(--text-muted);">${escapeHtml(card.module_title)}</span>`
+                 }
+               </div>
+             </div>
+
+             <div class="fc-actions-row">
+               ${
+                 !deck.flipped
+                   ? `<button type="button" id="btnFcFlip" class="btn btn-primary" style="min-width:220px;">
+                        <span>Ver resposta (Espaço)</span>
+                      </button>`
+                   : `<button type="button" id="btnFcReviewAgain" class="btn fc-btn-review">
+                        ${ICONS.reset}
+                        <span>Revisar de novo (1)</span>
+                      </button>
+                      <button type="button" id="btnFcMastered" class="btn fc-btn-master">
+                        ${ICONS.check}
+                        <span>Já domino! (2)</span>
+                      </button>`
+               }
+             </div>`
+      }
+    </div>
+  `;
+
+  document.getElementById("fcCardStage")?.addEventListener("click", (e) => {
+    if (e.target.closest("#btnFcOpenMod")) return;
+    deck.flipped = !deck.flipped;
+    renderView();
+  });
+
+  document.getElementById("fcCardStage")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      deck.flipped = !deck.flipped;
+      renderView();
+    }
+  });
+
+  document.getElementById("btnFcFlip")?.addEventListener("click", () => {
+    deck.flipped = true;
+    renderView();
+  });
+
+  document.getElementById("btnFcReviewAgain")?.addEventListener("click", () => rateFlashcard(deck, false));
+  document.getElementById("btnFcMastered")?.addEventListener("click", () => rateFlashcard(deck, true));
+
+  document.getElementById("btnFcOpenMod")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (card) openApostilaFullPage(card.module_id);
+  });
+
+  document.getElementById("btnFcShuffle")?.addEventListener("click", () => {
+    const src = opts.onResetSource ? opts.onResetSource() : deck.queue;
+    Object.assign(deck, createDeckState(shuffleArray(src)));
+    showToast("Cartões embaralhados!");
+    renderView();
+  });
+
+  document.getElementById("btnFcRestart")?.addEventListener("click", () => {
+    const src = opts.onResetSource ? opts.onResetSource() : deck.queue;
+    Object.assign(deck, createDeckState(src));
+    showToast("Baralho reiniciado.");
+    renderView();
+  });
+
+  document.getElementById("btnFcDoneReplay")?.addEventListener("click", () => {
+    const src = opts.onResetSource ? opts.onResetSource() : deck.queue;
+    Object.assign(deck, createDeckState(shuffleArray(src)));
+    renderView();
+  });
+
+  document.getElementById("btnFcDoneGoQuestions")?.addEventListener("click", () => navigateTo("questoes"));
+  document.getElementById("btnFcBackAction")?.addEventListener("click", () => opts.onBackAction?.run());
+}
+
+function renderFlashcardsView(container) {
+  const fc = state.flashcards;
+  const { modules } = state.bootstrap;
+  const modsFiltered =
+    fc.filterDiscipline === "all"
+      ? modules
+      : modules.filter((m) => m.discipline === fc.filterDiscipline);
+
+  container.innerHTML = `
+    <section class="filters-bar" aria-label="Filtros dos Cartões Rápidos">
+      <div class="disc-filter-row" role="group" aria-label="Filtrar por disciplina">
+        ${[
+          ["all", "Todas"],
+          ["ti", "TI / Python"],
+          ["legislacao", "Legislação"],
+          ["portugues", "Português"],
+        ]
+          .map(
+            ([id, label]) =>
+              `<button type="button" class="chip-btn ${fc.filterDiscipline === id ? "active" : ""}" data-fc-disc="${id}">${label}</button>`
+          )
+          .join("")}
+      </div>
+
+      <select id="fcFilterKind" class="field-select" aria-label="Tipo de cartão">
+        <option value="all" ${fc.filterKind === "all" ? "selected" : ""}>Todos os tipos</option>
+        <option value="Conceito / Glossário" ${fc.filterKind === "Conceito / Glossário" ? "selected" : ""}>Termos e Traduções (148)</option>
+        <option value="Teste Relâmpago" ${fc.filterKind === "Teste Relâmpago" ? "selected" : ""}>Testes Relâmpago (83)</option>
+      </select>
+
+      <select id="fcFilterMod" class="field-select" style="max-width:290px;" aria-label="Filtrar por módulo">
+        <option value="all" ${fc.filterModuleId === "all" ? "selected" : ""}>Todos os módulos (18)</option>
+        ${modsFiltered
+          .map((m) => `<option value="${m.id}" ${fc.filterModuleId === m.id ? "selected" : ""}>${escapeHtml(m.title)}</option>`)
+          .join("")}
+      </select>
+    </section>
+
+    <div id="standaloneFlashcardSlot">
+      ${
+        fc.loading
+          ? `<section class="panel"><div class="skeleton-line" style="width:45%;margin-bottom:14px;"></div><div class="skeleton-line" style="width:100%;height:200px;"></div></section>`
+          : ""
+      }
+    </div>
+  `;
+
+  container.querySelectorAll("[data-fc-disc]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      fc.filterDiscipline = btn.dataset.fcDisc;
+      fc.filterModuleId = "all";
+      rebuildStandaloneDeck();
+      renderView();
+    });
+  });
+
+  document.getElementById("fcFilterKind")?.addEventListener("change", (e) => {
+    fc.filterKind = e.target.value;
+    rebuildStandaloneDeck();
+    renderView();
+  });
+
+  document.getElementById("fcFilterMod")?.addEventListener("change", (e) => {
+    fc.filterModuleId = e.target.value;
+    rebuildStandaloneDeck();
+    renderView();
+  });
+
+  if (!fc.loading) {
+    if (!fc.deck) rebuildStandaloneDeck();
+    const slot = document.getElementById("standaloneFlashcardSlot");
+    if (slot) {
+      renderFlashcardDeck(slot, fc.deck, {
+        showModuleLink: true,
+        onResetSource: getFilteredStandaloneFlashcards,
+      });
+    }
+  }
 }
 
 /* ==========================================================================
@@ -2715,7 +3757,31 @@ function bindGlobalEvents() {
       closeManualModal();
       closeAccountModal();
       hideHighlightBars();
+      if (state.reader.showGlossary) {
+        state.reader.showGlossary = false;
+        renderView();
+      }
       return;
+    }
+
+    const activeDeck = !isTyping ? getActiveFlashcardDeck() : null;
+    if (activeDeck && activeDeck.index < activeDeck.queue.length) {
+      if (e.code === "Space" || e.key === " ") {
+        e.preventDefault();
+        activeDeck.flipped = !activeDeck.flipped;
+        renderView();
+        return;
+      }
+      if (activeDeck.flipped && e.key === "1") {
+        e.preventDefault();
+        rateFlashcard(activeDeck, false);
+        return;
+      }
+      if (activeDeck.flipped && e.key === "2") {
+        e.preventDefault();
+        rateFlashcard(activeDeck, true);
+        return;
+      }
     }
 
     if ((e.ctrlKey && e.key.toLowerCase() === "k") || (!isTyping && e.key === "/")) {

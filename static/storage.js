@@ -395,18 +395,68 @@ export const dataClient = {
     return { deleted: true, analytics: computeLocalAnalytics(st) };
   },
 
+  async getFlashcards(filters = {}) {
+    if ((await ensureMode()) === "api") {
+      const params = new URLSearchParams();
+      if (filters.discipline && filters.discipline !== "all") params.set("discipline", filters.discipline);
+      if (filters.moduleId && filters.moduleId !== "all") params.set("module_id", filters.moduleId);
+      const qs = params.toString();
+      return rawApi(`/api/flashcards${qs ? `?${qs}` : ""}`);
+    }
+    const cards = [];
+    for (const mod of _bundle.modules) {
+      if (filters.discipline && filters.discipline !== "all" && mod.discipline !== filters.discipline) continue;
+      if (filters.moduleId && filters.moduleId !== "all" && mod.id !== filters.moduleId) continue;
+      (mod.glossary || []).forEach((g, idx) => {
+        cards.push({
+          id: `fc-g-${mod.id}-${idx + 1}`,
+          kind: "Conceito / Glossário",
+          discipline: mod.discipline,
+          module_id: mod.id,
+          module_title: mod.title,
+          front: g.term,
+          hint: mod.discipline_label,
+          back_title: g.pt,
+          back_body: g.meaning,
+        });
+      });
+      (mod.sections || []).forEach((sec) => {
+        if (sec.check_question?.prompt && sec.check_question?.answer) {
+          cards.push({
+            id: `fc-c-${sec.id}`,
+            kind: "Teste Relâmpago",
+            discipline: mod.discipline,
+            module_id: mod.id,
+            module_title: mod.title,
+            front: sec.check_question.prompt,
+            hint: sec.heading,
+            back_title: "Resposta explicada",
+            back_body: sec.check_question.answer,
+          });
+        }
+      });
+    }
+    return { total: cards.length, items: cards };
+  },
+
   async getModuleDetail(moduleId) {
     if ((await ensureMode()) === "api") return rawApi(`/api/modules/${moduleId}`);
     const st = readLocalState();
     const mod = _bundle.modules.find((m) => m.id === moduleId);
     if (!mod) throw new Error("Apostila não encontrada.");
     const prog = st.module_progress[moduleId] || {};
-    const qCount = _bundle.questions.filter((q) => q.module_id === moduleId).length;
+    const latest = latestAttemptsMap(st);
+    const modQuestions = _bundle.questions
+      .filter((q) => q.module_id === moduleId)
+      .map((q) => ({ ...q, last_attempt: latest[q.id] || null }));
     return {
       ...mod,
-      questions_count: qCount,
+      questions_count: modQuestions.length,
+      module_questions: modQuestions,
       status: prog.status || "pending",
       notes: prog.notes || "",
+      read_sections: prog.read_sections || [],
+      highlights: (st.highlights || []).filter((h) => h.module_id === moduleId),
       updated_at: prog.updated_at || "",
     };
   },

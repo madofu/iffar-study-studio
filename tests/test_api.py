@@ -224,6 +224,28 @@ class TestIFFarStudyOS(unittest.TestCase):
         boot = self.client.get("/api/bootstrap").json()
         self.assertEqual(boot["analytics"]["settings"]["last_activity"]["section_id"], "ti-03-s2")
 
+    def test_flashcards_and_inline_module_questions(self):
+        # Detalhe da apostila agora entrega module_questions para prática embutida na Aula Guiada
+        detail = self.client.get("/api/modules/ti-01").json()
+        self.assertIn("module_questions", detail)
+        self.assertEqual(len(detail["module_questions"]), detail["questions_count"])
+        self.assertGreaterEqual(len(detail["module_questions"]), 5)
+
+        # Endpoint de Cartões Rápidos (Flashcards)
+        fc_all = self.client.get("/api/flashcards")
+        self.assertEqual(fc_all.status_code, 200)
+        body = fc_all.json()
+        self.assertEqual(body["total"], len(body["items"]))
+        self.assertEqual(body["total"], 231)
+
+        fc_ti = self.client.get("/api/flashcards?discipline=ti").json()
+        self.assertGreater(fc_ti["total"], 50)
+        self.assertTrue(all(item["discipline"] == "ti" for item in fc_ti["items"]))
+
+        fc_mod = self.client.get("/api/flashcards?module_id=ti-01").json()
+        self.assertGreaterEqual(fc_mod["total"], 10)
+        self.assertTrue(all(item["module_id"] == "ti-01" for item in fc_mod["items"]))
+
 
 if __name__ == "__main__":
     unittest.main()
