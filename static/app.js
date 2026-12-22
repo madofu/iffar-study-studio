@@ -1,5 +1,6 @@
 import { applyHighlightsToArticle, extractSelectionContext } from "./highlighter.js";
 import { escapeHtml, renderMarkdown, splitMarkdownIntoPills } from "./markdown.js";
+import { drawMindMapConnectors, renderMindMapHtml } from "./mindmap.js";
 import { dataClient, setUnauthorizedHandler } from "./storage.js";
 
 /* ==========================================================================
@@ -76,12 +77,15 @@ const state = {
     intervalId: null,
   },
   reader: {
-    mode: "catalog", // "catalog" (blocos visuais) | "article" (aula guiada / cartões / texto completo)
-    studyStyle: "guided", // "guided" | "flashcards" | "full"
+    mode: "catalog", // "catalog" (blocos visuais) | "article" (sala de estudo minimalista)
+    studyStyle: "guided", // "guided" (Passo a Passo) | "mindmap" (Mapa Mental) | "flashcards" | "full"
     activeStepIndex: 0,
     activePillIndex: 0,
     showAllPills: false,
     showGlossary: false,
+    showHighlightsDrawer: false,
+    showPracticePanel: false,
+    mindMapShowIdeas: false,
     glossaryQuery: "",
     inlineQuizIndex: 0,
     inlineSelected: null,
@@ -518,7 +522,7 @@ async function navigateTo(view, opts = {}) {
   syncChrome();
   window.scrollTo({ top: 0, behavior: "instant" });
 
-  if (view === "questoes" && state.qbank.items.length === 0) {
+  if (view === "questoes") {
     await fetchQuestions();
     return;
   }
@@ -528,6 +532,28 @@ async function navigateTo(view, opts = {}) {
   }
   renderView();
   document.getElementById("mainContent")?.focus({ preventScroll: true });
+}
+
+function applySidebarCollapsed(collapsed) {
+  const shell = document.getElementById("appShell");
+  const btn = document.getElementById("btnSidebarCollapse");
+  if (!shell) return;
+  shell.classList.toggle("sidebar-collapsed", Boolean(collapsed));
+  if (btn) {
+    btn.setAttribute("aria-pressed", collapsed ? "true" : "false");
+    btn.setAttribute("aria-label", collapsed ? "Expandir menu lateral" : "Recolher menu lateral");
+    btn.setAttribute("title", collapsed ? "Expandir menu lateral (Ctrl+B)" : "Recolher menu lateral (Ctrl+B)");
+  }
+  try {
+    localStorage.setItem("iffar_sidebar_collapsed", collapsed ? "1" : "0");
+  } catch (_) {}
+  setTimeout(() => drawMindMapConnectors(), 250);
+}
+
+function toggleSidebarCollapsed() {
+  const shell = document.getElementById("appShell");
+  if (!shell) return;
+  applySidebarCollapsed(!shell.classList.contains("sidebar-collapsed"));
 }
 
 function createDeckState(cards = []) {
@@ -591,18 +617,20 @@ function getQuestionsForStep(detail, stepIdx) {
 function resetStepLocalState() {
   state.reader.activePillIndex = 0;
   state.reader.showAllPills = false;
+  state.reader.showPracticePanel = false;
   state.reader.inlineQuizIndex = 0;
   state.reader.inlineSelected = null;
   state.reader.inlineFeedback = null;
 }
 
-function goToLessonStep(stepIdx) {
+function goToLessonStep(stepIdx, pillIdx = 0) {
   const detail = state.reader.moduleDetail;
   if (!detail) return;
   const maxStep = detail.sections.length; // último índice = Resumo & Notas
   const clamped = Math.max(0, Math.min(maxStep, stepIdx));
   state.reader.activeStepIndex = clamped;
   resetStepLocalState();
+  state.reader.activePillIndex = Math.max(0, Number(pillIdx) || 0);
   hideHighlightBars();
 
   if (clamped < detail.sections.length) {
@@ -629,6 +657,7 @@ async function openApostilaFullPage(moduleId, targetSectionId = null, opts = {})
   state.reader.studyStyle = opts.studyStyle || "guided";
   state.reader.selectedModuleId = moduleId;
   state.reader.showGlossary = false;
+  state.reader.showHighlightsDrawer = false;
   state.reader.glossaryQuery = "";
   resetStepLocalState();
   state.reader.loading = true;
@@ -1435,116 +1464,222 @@ function renderInlinePracticeHtml(detail, sec, stepIdx) {
   `;
 }
 
+function renderHighlightsDrawerHtml(detail, modules, mStats) {
+  if (!state.reader.showHighlightsDrawer) return "";
+  const highlights = detail.highlights || [];
+  return `
+    <section class="utility-drawer" aria-label="Grifos, status e troca rápida">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div style="display:inline-flex;align-items:center;gap:8px;font-weight:800;font-size:0.94rem;">
+          ${ICONS.highlighter}
+          <span>Grifos & Opções deste módulo (${highlights.length})</span>
+        </div>
+        <button type="button" id="btnCloseHlDrawer" class="btn btn-sm">Fechar</button>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">
+        <div class="field-group">
+          <label class="field-label" for="selModStatus">Status do módulo</label>
+          <select id="selModStatus" class="field-select" style="min-height:38px;font-size:0.86rem;">
+            ${["pending", "in_progress", "completed", "reviewed"]
+              .map((st) => `<option value="${st}" ${detail.status === st ? "selected" : ""}>${STATUS_LABELS[st]}</option>`)
+              .join("")}
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="selQuickSwitchMod">Ir para outra aula</label>
+          <select id="selQuickSwitchMod" class="field-select" style="min-height:38px;font-size:0.86rem;">
+            ${modules
+              .map(
+                (m) =>
+                  `<option value="${m.id}" ${m.id === detail.id ? "selected" : ""}>[${DISC_LABELS[m.discipline]}] ${escapeHtml(m.title)}</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+
+        <div class="field-group">
+          <span class="field-label">Aproveitamento prático</span>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:38px;">
+            <span class="tabular" style="font-size:0.86rem;color:var(--text-secondary);">
+              <strong style="color:var(--text-primary);">${mStats.answered > 0 ? `${mStats.accuracy_pct}%` : "—"}</strong>
+              (${mStats.correct} acertos · ${mStats.wrong} erros)
+            </span>
+            <button type="button" id="btnSidePracticeMod" class="btn btn-sm">
+              ${mStats.wrong > 0 ? `Revisar ${mStats.wrong} erro(s)` : `Banco (${detail.questions_count}q)`}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div style="padding-top:10px;border-top:1px solid var(--border);">
+        <div style="font-size:0.82rem;font-weight:700;color:var(--text-secondary);margin-bottom:6px;">
+          Meus Marca-Textos — selecione qualquer frase do texto para grifar em 4 cores
+        </div>
+        ${
+          highlights.length === 0
+            ? `<p style="font-size:0.84rem;color:var(--text-muted);">Nenhum destaque salvo neste módulo ainda.</p>`
+            : `<div class="hl-sidebar-list">
+                 ${highlights
+                   .map(
+                     (hl) => `
+                   <div class="hl-sidebar-item">
+                     <span class="hl-item-dot ${escapeHtml(hl.color)}"></span>
+                     <button type="button" class="hl-jump-btn" data-jump-hl="${hl.id}" data-jump-hl-sec="${escapeHtml(hl.section_id)}">“${escapeHtml(hl.quote.length > 110 ? hl.quote.slice(0, 110) + "…" : hl.quote)}”</button>
+                     <button type="button" class="hl-del-mini" data-del-hl="${hl.id}" aria-label="Remover marcação">${ICONS.trash}</button>
+                   </div>`
+                   )
+                   .join("")}
+               </div>`
+        }
+      </div>
+    </section>
+  `;
+}
+
 function renderGuidedStepHtml(detail, stepIdx, readSet) {
   const sec = detail.sections[stepIdx];
   const isRead = readSet.has(sec.id);
   const pills = splitMarkdownIntoPills(sec.body_md);
   if (state.reader.activePillIndex >= pills.length) state.reader.activePillIndex = 0;
   const activePill = pills[state.reader.activePillIndex] || pills[0];
+  const isLastPill = state.reader.activePillIndex >= pills.length - 1 || state.reader.showAllPills;
+  const stepQuestions = getQuestionsForStep(detail, stepIdx);
   const stepMinutes = Math.max(4, Math.round((detail.estimated_minutes || 25) / Math.max(1, detail.sections.length)));
   const isLastSection = stepIdx === detail.sections.length - 1;
+  const practiceOpen = state.reader.showPracticePanel || isLastPill || Boolean(state.reader.inlineFeedback);
 
   return `
-    <section id="sec-${escapeHtml(sec.id)}" class="editorial-section lesson-stage-flow">
-      <div>
-        <div class="lesson-kicker-row">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span class="lesson-step-tag">Etapa ${stepIdx + 1} de ${detail.sections.length}</span>
-            <span class="tag tag-neutral tabular">~${stepMinutes} min</span>
-            ${pills.length > 1 ? `<span class="tag tag-neutral tabular">${pills.length} pílulas curtas</span>` : ""}
+    <section id="sec-${escapeHtml(sec.id)}" class="editorial-section study-canvas">
+      <!-- Cabeçalho limpo da Etapa -->
+      <div class="study-step-head">
+        <div>
+          <h2 class="study-step-title">${escapeHtml(cleanStepShortTitle(sec.heading))}</h2>
+          <div class="study-step-sub tabular">
+            Etapa ${stepIdx + 1} de ${detail.sections.length} · ~${stepMinutes} min${pills.length > 1 ? ` · ${pills.length} tópicos curtos` : ""}
           </div>
-          <button type="button" class="btn-sec-read ${isRead ? "is-read" : ""}" data-toggle-sec-read="${escapeHtml(sec.id)}">
-            ${ICONS.check}
-            <span>${isRead ? "Etapa concluída" : "Marcar etapa"}</span>
-          </button>
         </div>
-        <h2 class="lesson-stage-title">${escapeHtml(cleanStepShortTitle(sec.heading))}</h2>
+        <button type="button" class="btn-sec-read ${isRead ? "is-read" : ""}" data-toggle-sec-read="${escapeHtml(sec.id)}">
+          ${ICONS.check}
+          <span>${isRead ? "Concluída" : "Marcar concluída"}</span>
+        </button>
       </div>
 
+      <!-- PASSO 1: Por onde começar (Ideia Central em 30s) -->
       ${
         sec.easy_explanation
-          ? `<div class="feynman-hero" data-hl-scope>
-               <div class="feynman-hero-label">
-                 ${ICONS.lightbulb}
-                 <span>Entenda em 30 segundos (Método Feynman — sem enrolação)</span>
-               </div>
-               <div class="feynman-hero-text">${renderMarkdown(sec.easy_explanation).replace(/^<p>|<\/p>$/g, "")}</div>
-             </div>`
-          : ""
-      }
-
-      ${
-        pills.length > 1
-          ? `<div class="pill-nav-block">
-               <div class="pill-nav-head">
-                 <span style="font-size:0.9rem;font-weight:800;color:var(--text-primary);">
-                   Estude por partes (${pills.length} tópicos curtos — um de cada vez)
+          ? `<div class="phase-block">
+               <div class="phase-marker-row">
+                 <span class="phase-marker">
+                   <span class="phase-num">1</span>
+                   <span>Comece aqui · Ideia central em 30 segundos</span>
                  </span>
-                 <button type="button" id="btnToggleAllPills" class="btn btn-ghost btn-sm">
-                   ${state.reader.showAllPills ? "Voltar para 1 tópico por vez" : `Ver todos os ${pills.length} juntos`}
-                 </button>
                </div>
-
-               ${
-                 state.reader.showAllPills
-                   ? `<div class="prose" data-hl-scope>${renderMarkdown(sec.body_md)}</div>`
-                   : `<div class="pill-tabs-row" role="tablist" aria-label="Tópicos desta etapa">
-                        ${pills
-                          .map(
-                            (p, pi) => `
-                          <button type="button" class="pill-topic-btn ${pi === state.reader.activePillIndex ? "active" : ""}" data-pick-pill="${pi}">
-                            <span class="mono" style="font-size:0.78rem;">${pi + 1}.</span>
-                            <span>${escapeHtml(p.title)}</span>
-                          </button>`
-                          )
-                          .join("")}
-                      </div>
-
-                      <div class="pill-content-stage">
-                        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                          <h3 class="pill-stage-title">${escapeHtml(activePill.title)}</h3>
-                          <span class="tag tag-neutral mono">Tópico ${state.reader.activePillIndex + 1} / ${pills.length}</span>
-                        </div>
-                        <div class="prose" data-hl-scope>${renderMarkdown(activePill.body_md)}</div>
-                        <div class="pill-pager-row">
-                          <button type="button" id="btnPrevPill" class="btn btn-sm" ${state.reader.activePillIndex === 0 ? "disabled" : ""}>
-                            ${ICONS.arrowLeft}
-                            <span>Tópico anterior</span>
-                          </button>
-                          <span class="tabular" style="font-size:0.83rem;font-weight:700;color:var(--text-muted);">
-                            ${state.reader.activePillIndex + 1} de ${pills.length} tópicos
-                          </span>
-                          <button type="button" id="btnNextPill" class="btn btn-sm ${state.reader.activePillIndex < pills.length - 1 ? "btn-primary" : ""}" ${state.reader.activePillIndex >= pills.length - 1 ? "disabled" : ""}>
-                            <span>Próximo tópico</span>
-                            ${ICONS.arrowRight}
-                          </button>
-                        </div>
-                      </div>`
-               }
-             </div>`
-          : `<div class="prose" data-hl-scope>${renderMarkdown(sec.body_md)}</div>`
-      }
-
-      ${
-        sec.fundatec_trap
-          ? `<div class="trap-callout" data-hl-scope style="margin:0;">
-               <div class="trap-callout-title">${ICONS.alert}<span>Pegadinha clássica da FUNDATEC (cuidado na prova!)</span></div>
-               <div>${renderMarkdown(sec.fundatec_trap)}</div>
+               <div class="feynman-minimal" data-hl-scope>
+                 ${renderMarkdown(sec.easy_explanation).replace(/^<p>|<\/p>$/g, "")}
+               </div>
              </div>`
           : ""
       }
 
-      ${renderInlinePracticeHtml(detail, sec, stepIdx)}
+      <!-- PASSO 2: Conteúdo dividido em tópicos curtos (1 por vez) -->
+      <div class="phase-block">
+        <div class="phase-marker-row">
+          <span class="phase-marker">
+            <span class="phase-num">2</span>
+            <span>${pills.length > 1 ? `Estude um tópico por vez (${state.reader.activePillIndex + 1} de ${pills.length})` : "Conteúdo essencial"}</span>
+          </span>
+          ${
+            pills.length > 1
+              ? `<button type="button" id="btnToggleAllPills" class="btn btn-ghost btn-sm">
+                   ${state.reader.showAllPills ? "Voltar para 1 por vez" : "Ver todos juntos"}
+                 </button>`
+              : ""
+          }
+        </div>
 
-      <div class="lesson-bottom-nav">
-        <button type="button" id="btnPrevLessonStep" class="btn" ${stepIdx === 0 ? "disabled" : ""}>
+        ${
+          pills.length > 1
+            ? state.reader.showAllPills
+              ? `<div class="prose" data-hl-scope>${renderMarkdown(sec.body_md)}</div>`
+              : `<div class="topic-rail" role="tablist" aria-label="Tópicos desta etapa">
+                   ${pills
+                     .map(
+                       (p, pi) => `
+                     <button type="button" class="topic-tab ${pi === state.reader.activePillIndex ? "active" : ""}" data-pick-pill="${pi}">
+                       <span class="mono" style="font-size:0.78rem;">${pi + 1}.</span>
+                       <span>${escapeHtml(p.title)}</span>
+                     </button>`
+                     )
+                     .join("")}
+                 </div>
+
+                 <div class="topic-reading-body">
+                   <h3 class="topic-reading-title">${escapeHtml(activePill.title)}</h3>
+                   <div class="prose" data-hl-scope>${renderMarkdown(activePill.body_md)}</div>
+                   <div class="pill-pager-row">
+                     <button type="button" id="btnPrevPill" class="btn btn-sm" ${state.reader.activePillIndex === 0 ? "disabled" : ""}>
+                       ${ICONS.arrowLeft}
+                       <span>Anterior</span>
+                     </button>
+                     <span class="tabular" style="font-size:0.82rem;color:var(--text-muted);font-weight:600;">
+                       Tópico ${state.reader.activePillIndex + 1} de ${pills.length}
+                     </span>
+                     <button type="button" id="btnNextPill" class="btn btn-sm ${state.reader.activePillIndex < pills.length - 1 ? "btn-primary" : ""}" ${state.reader.activePillIndex >= pills.length - 1 ? "disabled" : ""}>
+                       <span>Próximo tópico</span>
+                       ${ICONS.arrowRight}
+                     </button>
+                   </div>
+                 </div>`
+            : `<div class="prose" data-hl-scope>${renderMarkdown(sec.body_md)}</div>`
+        }
+
+        ${
+          sec.fundatec_trap && isLastPill
+            ? `<div class="trap-callout" data-hl-scope style="margin:6px 0 0;">
+                 <div class="trap-callout-title">${ICONS.alert}<span>Ponto de atenção na prova (FUNDATEC)</span></div>
+                 <div>${renderMarkdown(sec.fundatec_trap)}</div>
+               </div>`
+            : ""
+        }
+      </div>
+
+      <!-- PASSO 3: Pratique e decida onde parar -->
+      <div class="phase-block">
+        <div class="phase-marker-row">
+          <span class="phase-marker">
+            <span class="phase-num">3</span>
+            <span>Fixe o que aprendeu (${stepQuestions.length} questão${stepQuestions.length === 1 ? "" : "ões"} prática${stepQuestions.length === 1 ? "" : "s"})</span>
+          </span>
+          ${
+            !practiceOpen
+              ? `<button type="button" id="btnOpenInlinePractice" class="btn btn-sm">Praticar agora</button>`
+              : ""
+          }
+        </div>
+
+        ${
+          practiceOpen
+            ? renderInlinePracticeHtml(detail, sec, stepIdx)
+            : `<p style="font-size:0.88rem;color:var(--text-secondary);">
+                 Ao terminar os tópicos acima, a prática desta etapa abre automaticamente (ou clique em <strong>Praticar agora</strong> quando quiser).
+               </p>`
+        }
+      </div>
+
+      <!-- Rodapé de parada segura / avanço -->
+      <div class="stop-pause-footer">
+        <button type="button" id="btnPrevLessonStep" class="btn btn-sm" ${stepIdx === 0 ? "disabled" : ""}>
           ${ICONS.arrowLeft}
           <span>Etapa anterior</span>
         </button>
 
+        <span class="stop-reassure">Progresso salvo na nuvem · você pode pausar aqui</span>
+
         <button type="button" id="btnCompleteAndNextStep" class="btn btn-primary">
           ${ICONS.check}
-          <span>${isLastSection ? "Concluir última etapa e ver Resumo" : "Concluir etapa e avançar"}</span>
+          <span>${isLastSection ? "Concluir e ver Resumo" : `Concluir e ir para Etapa ${stepIdx + 2}`}</span>
           ${ICONS.arrowRight}
         </button>
       </div>
@@ -1679,11 +1814,13 @@ function renderApostilaFullReader(container) {
 
   if (state.reader.loading || !detail) {
     container.innerHTML = `
-      <section class="panel">
-        <div class="skeleton-line" style="width:45%;height:30px;margin-bottom:14px;"></div>
-        <div class="skeleton-line" style="width:92%;margin-bottom:10px;"></div>
-        <div class="skeleton-line" style="width:78%;height:140px;"></div>
-      </section>
+      <div class="lesson-room">
+        <section class="study-canvas">
+          <div class="skeleton-line" style="width:45%;height:28px;margin-bottom:14px;"></div>
+          <div class="skeleton-line" style="width:92%;margin-bottom:10px;"></div>
+          <div class="skeleton-line" style="width:78%;height:140px;"></div>
+        </section>
+      </div>
     `;
     return;
   }
@@ -1701,194 +1838,114 @@ function renderApostilaFullReader(container) {
   const deckCount = state.reader.moduleDeck?.totalUnique || buildModuleFlashcards(detail).length;
 
   container.innerHTML = `
-    <!-- Cabeçalho da Aula / Apostila -->
-    <section class="reader-full-header ${detail.discipline}" aria-label="Cabeçalho da aula">
-      <div class="reader-toolbar-row">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <button type="button" id="btnBackToCatalog" class="btn btn-sm">
-            ${ICONS.arrowLeft}
-            <span>Todas as aulas</span>
-          </button>
-          <span class="tag tag-${detail.discipline}">${DISC_LABELS[detail.discipline] || escapeHtml(detail.discipline_label)}</span>
-          <span class="tag ${detail.priority === "Alta" ? "tag-warning" : "tag-neutral"}">Prioridade ${escapeHtml(detail.priority)}</span>
-          <span class="tag tag-neutral tabular">~${detail.estimated_minutes} min</span>
+    <div class="lesson-room ${styleMode === "mindmap" ? "wide-map" : ""}">
+      <!-- Barra Minimalista (2 linhas calmas, zero título duplicado, zero sidebar direita) -->
+      <header class="lesson-minimal-bar" aria-label="Controles da aula">
+        <div class="lesson-top-line">
+          <div class="lesson-crumb">
+            <button type="button" id="btnBackToCatalog" class="btn btn-ghost btn-sm" style="padding:4px 8px;">
+              ${ICONS.arrowLeft}
+              <span>Aulas</span>
+            </button>
+            <span class="lesson-disc-dot ${detail.discipline}" aria-hidden="true"></span>
+            <span>${DISC_LABELS[detail.discipline]} · ~${detail.estimated_minutes} min</span>
+          </div>
+
+          <div class="lesson-quiet-tools">
+            ${
+              glossary.length > 0
+                ? `<button type="button" id="btnToggleGlossary" class="btn btn-ghost btn-sm ${state.reader.showGlossary ? "btn-primary" : ""}">
+                     ${ICONS.globe}
+                     <span>Dicionário (${glossary.length})</span>
+                   </button>`
+                : ""
+            }
+            <button type="button" id="btnToggleHlDrawer" class="btn btn-ghost btn-sm ${state.reader.showHighlightsDrawer ? "btn-primary" : ""}" title="Ver seus grifos, status e trocar módulo">
+              ${ICONS.highlighter}
+              <span>Grifos (${highlights.length})</span>
+            </button>
+            <button type="button" id="btnFontMinus" class="btn btn-ghost btn-sm" aria-label="Diminuir fonte">A-</button>
+            <button type="button" id="btnFontPlus" class="btn btn-ghost btn-sm" aria-label="Aumentar fonte">A+</button>
+            <button type="button" id="btnStartTimerMod" class="btn btn-ghost btn-sm" title="Iniciar cronômetro para esta aula">
+              ${ICONS.timer}
+              <span>Timer</span>
+            </button>
+          </div>
         </div>
 
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          ${
-            glossary.length > 0
-              ? `<button type="button" id="btnToggleGlossary" class="btn btn-sm ${state.reader.showGlossary ? "btn-primary" : ""}">
-                   ${ICONS.globe}
-                   <span>Dicionário (${glossary.length})</span>
-                 </button>`
-              : ""
-          }
-          <button type="button" id="btnFontMinus" class="btn btn-sm" aria-label="Diminuir fonte">A-</button>
-          <button type="button" id="btnFontPlus" class="btn btn-sm" aria-label="Aumentar fonte">A+</button>
-          <select id="selModStatus" class="field-select" style="min-height:36px;padding:4px 10px;font-size:0.84rem;" aria-label="Status de estudo da apostila">
-            ${["pending", "in_progress", "completed", "reviewed"]
-              .map((st) => `<option value="${st}" ${detail.status === st ? "selected" : ""}>${STATUS_LABELS[st]}</option>`)
-              .join("")}
-          </select>
-          <button type="button" id="btnStartTimerMod" class="btn btn-sm">
-            ${ICONS.timer}
-            <span>Cronometrar</span>
-          </button>
-        </div>
-      </div>
+        <div class="lesson-mode-line">
+          <div class="timer-mode-tabs" role="tablist" aria-label="Formato de estudo">
+            <button type="button" class="mode-tab ${styleMode === "guided" ? "active" : ""}" data-study-style="guided">
+              Passo a Passo
+            </button>
+            <button type="button" class="mode-tab ${styleMode === "mindmap" ? "active" : ""}" data-study-style="mindmap">
+              Mapa Mental
+            </button>
+            <button type="button" class="mode-tab ${styleMode === "flashcards" ? "active" : ""}" data-study-style="flashcards">
+              Cartões (${deckCount})
+            </button>
+            <button type="button" class="mode-tab ${styleMode === "full" ? "active" : ""}" data-study-style="full">
+              Texto Completo
+            </button>
+          </div>
 
-      <div>
-        <h1 class="reader-headline">${escapeHtml(detail.title)}</h1>
-        <p class="reader-subtitle">${escapeHtml(detail.subtitle)}</p>
-      </div>
-
-      <!-- Seletor de 3 Modos de Estudo + Progresso -->
-      <div class="reader-mode-bar">
-        <div class="timer-mode-tabs" role="tablist" aria-label="Formato de estudo">
-          <button type="button" class="mode-tab ${styleMode === "guided" ? "active" : ""}" data-study-style="guided">
-            Aula Guiada
-          </button>
-          <button type="button" class="mode-tab ${styleMode === "flashcards" ? "active" : ""}" data-study-style="flashcards">
-            Cartões Rápidos (${deckCount})
-          </button>
-          <button type="button" class="mode-tab ${styleMode === "full" ? "active" : ""}" data-study-style="full">
-            Texto Completo
-          </button>
-        </div>
-
-        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-          ${
-            styleMode !== "flashcards"
-              ? `<span class="hl-hint-chip" title="Selecione qualquer frase para destacar em 4 cores">
-                   ${ICONS.highlighter}
-                   <span>Selecione texto para grifar</span>
-                 </span>`
-              : ""
-          }
-          <span class="tabular" style="font-size:0.84rem;font-weight:700;color:var(--text-secondary);">
-            Etapas: <strong style="color:var(--text-primary);">${readCount}/${detail.sections.length} (${readPct}%)</strong>
-          </span>
-          <span class="tabular" style="font-size:0.84rem;font-weight:700;color:var(--text-secondary);">
-            Prática: <strong style="color:var(--text-primary);">${mStats.answered > 0 ? `${mStats.correct}/${mStats.answered} (${mStats.accuracy_pct}%)` : `0/${mStats.total}`}</strong>
+          <span class="tabular" style="font-size:0.82rem;font-weight:700;color:var(--text-muted);">
+            ${readCount}/${detail.sections.length} etapas (${readPct}%)
+            ${mStats.answered > 0 ? ` · Prática ${mStats.accuracy_pct}%` : ""}
           </span>
         </div>
-      </div>
+
+        <div class="lesson-slim-progress" role="progressbar" aria-valuenow="${readPct}" aria-valuemin="0" aria-valuemax="100">
+          <div class="lesson-slim-progress-fill" style="width:${readPct}%"></div>
+        </div>
+      </header>
+
+      ${renderGlossaryDrawerHtml(detail)}
+      ${renderHighlightsDrawerHtml(detail, modules, mStats)}
 
       ${
         styleMode === "guided"
-          ? `<nav class="lesson-stepper" aria-label="Etapas da aula guiada">
+          ? `<nav class="path-track" aria-label="Trilha numerada de etapas">
                ${detail.sections
                  .map((s, idx) => {
                    const isDone = readSet.has(s.id);
                    const isActive = state.reader.activeStepIndex === idx;
                    return `
-                     <button type="button" class="step-pill ${isActive ? "active" : ""} ${isDone ? "done" : ""}" data-lesson-step="${idx}" title="${escapeHtml(s.heading)}">
-                       ${isDone ? ICONS.check : `<span class="step-pill-num">${idx + 1}</span>`}
-                       <span class="step-pill-text">${escapeHtml(cleanStepShortTitle(s.heading))}</span>
+                     ${idx > 0 ? `<span class="path-connector" aria-hidden="true"></span>` : ""}
+                     <button type="button" class="path-node ${isActive ? "active" : ""} ${isDone ? "done" : ""}" data-lesson-step="${idx}" title="${escapeHtml(s.heading)}">
+                       ${isDone ? ICONS.check : `<span class="mono">${idx + 1}</span>`}
+                       <span>${isActive ? escapeHtml(cleanStepShortTitle(s.heading).slice(0, 28) + (cleanStepShortTitle(s.heading).length > 28 ? "…" : "")) : `Etapa ${idx + 1}`}</span>
                      </button>
                    `;
                  })
                  .join("")}
-               <button type="button" class="step-pill ${state.reader.activeStepIndex === detail.sections.length ? "active" : ""}" data-lesson-step="${detail.sections.length}">
-                 ${ICONS.sparkles}
-                 <span>Resumo & Notas</span>
+               <span class="path-connector" aria-hidden="true"></span>
+               <button type="button" class="path-node ${state.reader.activeStepIndex === detail.sections.length ? "active" : ""}" data-lesson-step="${detail.sections.length}">
+                 <span>Resumo</span>
                </button>
              </nav>`
           : ""
       }
-    </section>
 
-    ${renderGlossaryDrawerHtml(detail)}
-
-    ${
-      styleMode === "flashcards"
-        ? `<section id="moduleFlashcardSlot" aria-label="Cartões rápidos do módulo"></section>`
-        : `
-    <!-- Corpo Principal + Barra Lateral Contextual -->
-    <div class="reader-full-body">
-      <article id="readerArticleMain" class="reader-article-main" aria-label="Conteúdo da aula">
-        ${
-          styleMode === "guided"
-            ? state.reader.activeStepIndex < detail.sections.length
-              ? renderGuidedStepHtml(detail, state.reader.activeStepIndex, readSet)
-              : renderGuidedSummaryHtml(detail, prevMod, nextMod)
-            : renderFullTextSectionsHtml(detail, readSet, prevMod, nextMod)
-        }
-      </article>
-
-      <aside class="reader-aside-toc" aria-label="Roteiro, marca-textos e desempenho">
-        <div class="toc-panel">
-          <div class="toc-panel-title">Roteiro da aula (${readCount}/${detail.sections.length})</div>
-          ${detail.sections
-            .map((s, idx) =>
-              styleMode === "guided"
-                ? `<button type="button" class="toc-link ${state.reader.activeStepIndex === idx ? "active" : ""}" style="width:100%;border:none;background:${state.reader.activeStepIndex === idx ? "var(--primary-tint)" : "transparent"};color:${state.reader.activeStepIndex === idx ? "var(--primary-fg)" : "var(--text-secondary)"};text-align:left;" data-lesson-step="${idx}">
-                     <span class="toc-link-row">
-                       <span class="toc-read-dot ${readSet.has(s.id) ? "done" : ""}"></span>
-                       <span>${escapeHtml(s.heading)}</span>
-                     </span>
-                   </button>`
-                : `<a class="toc-link" href="#sec-${escapeHtml(s.id)}">
-                     <span class="toc-link-row">
-                       <span class="toc-read-dot ${readSet.has(s.id) ? "done" : ""}"></span>
-                       <span>${escapeHtml(s.heading)}</span>
-                     </span>
-                   </a>`
-            )
-            .join("")}
-        </div>
-
-        <div class="toc-panel">
-          <div class="toc-panel-title">Meus Marca-Textos (${highlights.length})</div>
-          ${
-            highlights.length === 0
-              ? `<p style="font-size:0.82rem;color:var(--text-muted);line-height:1.5;">Selecione qualquer frase do texto para destacar em amarelo, verde, azul ou rosa. Fica salvo na nuvem.</p>`
-              : `<div class="hl-sidebar-list">
-                   ${highlights
-                     .map(
-                       (hl) => `
-                     <div class="hl-sidebar-item">
-                       <span class="hl-item-dot ${escapeHtml(hl.color)}"></span>
-                       <button type="button" class="hl-jump-btn" data-jump-hl="${hl.id}" data-jump-hl-sec="${escapeHtml(hl.section_id)}" title="Ir para este destaque">“${escapeHtml(hl.quote.length > 96 ? hl.quote.slice(0, 96) + "…" : hl.quote)}”</button>
-                       <button type="button" class="hl-del-mini" data-del-hl="${hl.id}" aria-label="Remover marcação">${ICONS.trash}</button>
-                     </div>`
-                     )
-                     .join("")}
-                 </div>`
-          }
-        </div>
-
-        <div class="toc-panel">
-          <div class="toc-panel-title">Como estou neste módulo</div>
-          <div class="mastery-meter-row">
-            <span>Aproveitamento</span>
-            <span class="mastery-meter-big">${mStats.answered > 0 ? `${mStats.accuracy_pct}%` : "—"}</span>
-          </div>
-          <div style="font-size:0.81rem;color:var(--text-secondary);">
-            ${mStats.correct} acertos · ${mStats.wrong} erros · ${Math.max(0, mStats.total - mStats.answered)} pendentes
-          </div>
-          <button type="button" id="btnSidePracticeMod" class="btn btn-primary btn-sm" style="width:100%;margin-top:4px;">
-            <span>${mStats.wrong > 0 ? `Revisar ${mStats.wrong} erro(s)` : `Banco completo (${detail.questions_count}q)`}</span>
-          </button>
-        </div>
-
-        <div class="toc-panel">
-          <div class="toc-panel-title">Trocar rápido de módulo</div>
-          <select id="selQuickSwitchMod" class="field-select" style="min-height:38px;font-size:0.84rem;" aria-label="Ir para outra aula">
-            ${modules
-              .map(
-                (m) =>
-                  `<option value="${m.id}" ${m.id === detail.id ? "selected" : ""}>[${DISC_LABELS[m.discipline]}] ${escapeHtml(m.title)}</option>`
-              )
-              .join("")}
-          </select>
-        </div>
-      </aside>
-    </div>`
-    }
+      ${
+        styleMode === "mindmap"
+          ? renderMindMapHtml(detail, { showIdeas: state.reader.mindMapShowIdeas })
+          : styleMode === "flashcards"
+          ? `<section id="moduleFlashcardSlot" aria-label="Cartões rápidos do módulo"></section>`
+          : `<article id="readerArticleMain" aria-label="Conteúdo da aula">
+               ${
+                 styleMode === "guided"
+                   ? state.reader.activeStepIndex < detail.sections.length
+                     ? renderGuidedStepHtml(detail, state.reader.activeStepIndex, readSet)
+                     : `<div class="study-canvas">${renderGuidedSummaryHtml(detail, prevMod, nextMod)}</div>`
+                   : `<div class="study-canvas">${renderFullTextSectionsHtml(detail, readSet, prevMod, nextMod)}</div>`
+               }
+             </article>`
+      }
+    </div>
   `;
 
-  // Bindings comuns do cabeçalho
+  // Bindings comuns
   document.getElementById("btnBackToCatalog")?.addEventListener("click", () => {
     cleanupSectionObserver();
     hideHighlightBars();
@@ -1900,12 +1957,24 @@ function renderApostilaFullReader(container) {
 
   document.getElementById("btnToggleGlossary")?.addEventListener("click", () => {
     state.reader.showGlossary = !state.reader.showGlossary;
+    if (state.reader.showGlossary) state.reader.showHighlightsDrawer = false;
     renderView();
     if (state.reader.showGlossary) document.getElementById("glossarySearchInput")?.focus();
   });
 
   document.getElementById("btnCloseGlossary")?.addEventListener("click", () => {
     state.reader.showGlossary = false;
+    renderView();
+  });
+
+  document.getElementById("btnToggleHlDrawer")?.addEventListener("click", () => {
+    state.reader.showHighlightsDrawer = !state.reader.showHighlightsDrawer;
+    if (state.reader.showHighlightsDrawer) state.reader.showGlossary = false;
+    renderView();
+  });
+
+  document.getElementById("btnCloseHlDrawer")?.addEventListener("click", () => {
+    state.reader.showHighlightsDrawer = false;
     renderView();
   });
 
@@ -1941,12 +2010,84 @@ function renderApostilaFullReader(container) {
     showToast(`Módulo marcado como "${STATUS_LABELS[status]}".`);
   });
 
+  document.getElementById("selQuickSwitchMod")?.addEventListener("change", (e) => {
+    openApostilaFullPage(e.target.value);
+  });
+
+  document.getElementById("btnSidePracticeMod")?.addEventListener("click", async () => {
+    state.qbank.discipline = detail.discipline;
+    state.qbank.moduleId = detail.id;
+    state.qbank.status = mStats.wrong > 0 ? "wrong" : "all";
+    state.qbank.difficulty = "all";
+    state.qbank.searchQuery = "";
+    state.qbank.items = [];
+    await navigateTo("questoes");
+  });
+
   document.getElementById("btnStartTimerMod")?.addEventListener("click", () => {
     state.timer.discipline = detail.discipline;
     state.timer.moduleId = detail.id;
     startStudyTimer();
     showToast(`Cronômetro iniciado para "${detail.title}".`);
   });
+
+  container.querySelectorAll("[data-jump-hl]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const hlId = btn.dataset.jumpHl;
+      const hlSecId = btn.dataset.jumpHlSec;
+      state.reader.showHighlightsDrawer = false;
+      const focusMark = () => {
+        const mark = document.getElementById("readerArticleMain")?.querySelector(`mark.hl-mark[data-hl-id="${hlId}"]`);
+        if (mark) {
+          mark.scrollIntoView({ behavior: "smooth", block: "center" });
+          mark.classList.add("hl-pulse");
+          setTimeout(() => mark.classList.remove("hl-pulse"), 1500);
+          return true;
+        }
+        return false;
+      };
+      if (styleMode === "guided" && hlSecId) {
+        const targetIdx = detail.sections.findIndex((s) => s.id === hlSecId);
+        if (targetIdx >= 0) {
+          state.reader.activeStepIndex = targetIdx;
+          state.reader.showAllPills = true;
+          renderView();
+          requestAnimationFrame(focusMark);
+          return;
+        }
+      }
+      renderView();
+      requestAnimationFrame(focusMark);
+    });
+  });
+
+  container.querySelectorAll("[data-del-hl]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const hlId = Number(btn.dataset.delHl);
+      await dataClient.deleteHighlight(hlId);
+      detail.highlights = (detail.highlights || []).filter((x) => x.id !== hlId);
+      showToast("Marcação removida.");
+      renderView();
+    });
+  });
+
+  // Se estiver no Mapa Mental
+  if (styleMode === "mindmap") {
+    requestAnimationFrame(() => drawMindMapConnectors());
+    document.getElementById("btnMmToggleIdeas")?.addEventListener("click", () => {
+      state.reader.mindMapShowIdeas = !state.reader.mindMapShowIdeas;
+      renderView();
+    });
+    container.querySelectorAll("[data-mm-step]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sIdx = Number(btn.dataset.mmStep);
+        const pIdx = btn.dataset.mmPill !== undefined ? Number(btn.dataset.mmPill) : 0;
+        state.reader.studyStyle = "guided";
+        goToLessonStep(sIdx, pIdx);
+      });
+    });
+    return;
+  }
 
   // Se estiver na aba Cartões Rápidos do módulo
   if (styleMode === "flashcards") {
@@ -1959,7 +2100,7 @@ function renderApostilaFullReader(container) {
         title: `Cartões Rápidos · ${detail.title}`,
         showModuleLink: false,
         onBackAction: {
-          label: "Voltar para Aula Guiada",
+          label: "Voltar para Passo a Passo",
           run: () => {
             state.reader.studyStyle = "guided";
             renderView();
@@ -1971,7 +2112,7 @@ function renderApostilaFullReader(container) {
     return;
   }
 
-  // Aplica marca-textos salvos inline sobre o artigo renderizado (funciona em Aula Guiada e Texto Completo!)
+  // Aplica marca-textos salvos inline sobre o artigo renderizado
   const articleEl = document.getElementById("readerArticleMain");
   applyHighlightsToArticle(articleEl, highlights);
 
@@ -2007,12 +2148,12 @@ function renderApostilaFullReader(container) {
     positionFloatingBar(document.getElementById("hlEditPopover"), mark.getBoundingClientRect());
   });
 
-  // Navegação do Stepper (Aula Guiada)
+  // Trilha numerada
   container.querySelectorAll("[data-lesson-step]").forEach((btn) => {
     btn.addEventListener("click", () => goToLessonStep(Number(btn.dataset.lessonStep)));
   });
 
-  // Pílulas de sub-tópico (Aula Guiada)
+  // Tópicos curtos
   container.querySelectorAll("[data-pick-pill]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.reader.activePillIndex = Number(btn.dataset.pickPill);
@@ -2041,7 +2182,12 @@ function renderApostilaFullReader(container) {
     renderView();
   });
 
-  // Questão prática embutida na etapa (Aula Guiada)
+  document.getElementById("btnOpenInlinePractice")?.addEventListener("click", () => {
+    state.reader.showPracticePanel = true;
+    renderView();
+  });
+
+  // Questão prática embutida na etapa
   container.querySelectorAll("[data-inline-q]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.reader.inlineQuizIndex = Number(btn.dataset.inlineQ);
@@ -2074,6 +2220,7 @@ function renderApostilaFullReader(container) {
       recomputeModuleStats(detail);
       state.bootstrap.analytics = res.analytics;
       syncChrome();
+      showToast(res.is_correct ? "Acertou! Salvo no seu progresso." : "Salvo no Caderno de Erros para você revisar depois.");
       renderView();
     } catch (err) {
       showToast(`Erro ao registrar resposta: ${err.message}`);
@@ -2093,7 +2240,6 @@ function renderApostilaFullReader(container) {
     renderView();
   });
 
-  // Botões de navegação entre etapas (Aula Guiada)
   document.getElementById("btnPrevLessonStep")?.addEventListener("click", () => {
     goToLessonStep(state.reader.activeStepIndex - 1);
   });
@@ -2102,7 +2248,6 @@ function renderApostilaFullReader(container) {
     const sec = detail.sections[state.reader.activeStepIndex];
     const nextIdx = state.reader.activeStepIndex + 1;
     if (sec) {
-      // Atualização otimista imediata (0ms) + sincronização assíncrona com o Neon
       const curSet = new Set(detail.read_sections || []);
       curSet.add(sec.id);
       detail.read_sections = Array.from(curSet);
@@ -2118,7 +2263,7 @@ function renderApostilaFullReader(container) {
       }
       toggleSectionRead(detail, sec.id, true).catch(() => {});
     }
-    showToast(nextIdx >= detail.sections.length ? "Etapas concluídas! Confira o resumo de véspera." : "Etapa concluída! Avançando...");
+    showToast(nextIdx >= detail.sections.length ? "Etapas concluídas! Confira o resumo." : "Etapa concluída! Avançando...");
     goToLessonStep(nextIdx);
   });
 
@@ -2142,7 +2287,6 @@ function renderApostilaFullReader(container) {
     await navigateTo("questoes");
   });
 
-  // Botões "Marcar como lida"
   container.querySelectorAll("[data-toggle-sec-read]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       await toggleSectionRead(detail, btn.dataset.toggleSecRead);
@@ -2150,7 +2294,6 @@ function renderApostilaFullReader(container) {
     });
   });
 
-  // Mini-checagem de 10s
   container.querySelectorAll("[data-toggle-check]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const id = btn.dataset.toggleCheck;
@@ -2159,58 +2302,6 @@ function renderApostilaFullReader(container) {
       const isHidden = ans.classList.toggle("hidden");
       btn.textContent = isHidden ? "Revelar resposta explicada" : "Ocultar resposta";
     });
-  });
-
-  // Saltar para destaque (suporta Aula Guiada trocando etapa/pílula automaticamente!)
-  container.querySelectorAll("[data-jump-hl]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const hlId = btn.dataset.jumpHl;
-      const hlSecId = btn.dataset.jumpHlSec;
-      const focusMark = () => {
-        const mark = document.getElementById("readerArticleMain")?.querySelector(`mark.hl-mark[data-hl-id="${hlId}"]`);
-        if (mark) {
-          mark.scrollIntoView({ behavior: "smooth", block: "center" });
-          mark.classList.add("hl-pulse");
-          setTimeout(() => mark.classList.remove("hl-pulse"), 1500);
-          return true;
-        }
-        return false;
-      };
-      if (focusMark()) return;
-      if (styleMode === "guided" && hlSecId) {
-        const targetIdx = detail.sections.findIndex((s) => s.id === hlSecId);
-        if (targetIdx >= 0) {
-          state.reader.activeStepIndex = targetIdx;
-          state.reader.showAllPills = true;
-          renderView();
-          requestAnimationFrame(focusMark);
-        }
-      }
-    });
-  });
-
-  container.querySelectorAll("[data-del-hl]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const hlId = Number(btn.dataset.delHl);
-      await dataClient.deleteHighlight(hlId);
-      detail.highlights = (detail.highlights || []).filter((x) => x.id !== hlId);
-      showToast("Marcação removida.");
-      renderView();
-    });
-  });
-
-  document.getElementById("btnSidePracticeMod")?.addEventListener("click", async () => {
-    state.qbank.discipline = detail.discipline;
-    state.qbank.moduleId = detail.id;
-    state.qbank.status = mStats.wrong > 0 ? "wrong" : "all";
-    state.qbank.difficulty = "all";
-    state.qbank.searchQuery = "";
-    state.qbank.items = [];
-    await navigateTo("questoes");
-  });
-
-  document.getElementById("selQuickSwitchMod")?.addEventListener("change", (e) => {
-    openApostilaFullPage(e.target.value);
   });
 
   container.querySelectorAll("[data-copy-code]").forEach((btn) => {
@@ -2237,51 +2328,31 @@ function renderApostilaFullReader(container) {
   document.getElementById("btnPrevMod")?.addEventListener("click", () => prevMod && openApostilaFullPage(prevMod.id));
   document.getElementById("btnNextMod")?.addEventListener("click", () => nextMod && openApostilaFullPage(nextMod.id));
 
-  // Observer de leitura somente no modo Texto Completo
-  if (styleMode === "full") {
+  if (styleMode === "full" && typeof IntersectionObserver !== "undefined") {
     const sectionMap = Object.fromEntries(detail.sections.map((s) => [`sec-${s.id}`, s]));
-    container.querySelectorAll("a.toc-link").forEach((link) => {
-      link.addEventListener("click", () => {
-        const targetKey = (link.getAttribute("href") || "").replace(/^#/, "");
-        const sec = sectionMap[targetKey];
-        if (sec) {
-          saveLastActivity({
+    _sectionObserver = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.find((entry) => entry.isIntersecting);
+        if (!visible) return;
+        const sec = sectionMap[visible.target.id];
+        if (!sec) return;
+        const cur = state.bootstrap?.analytics?.settings?.last_activity;
+        if (cur && cur.type === "module" && cur.module_id === detail.id && cur.section_id === sec.id) return;
+        saveLastActivity(
+          {
             type: "module",
             module_id: detail.id,
             module_title: detail.title,
             discipline: detail.discipline,
             section_id: sec.id,
             section_heading: sec.heading,
-          });
-        }
-      });
-    });
-
-    if (typeof IntersectionObserver !== "undefined") {
-      _sectionObserver = new IntersectionObserver(
-        (entries) => {
-          const visible = entries.find((entry) => entry.isIntersecting);
-          if (!visible) return;
-          const sec = sectionMap[visible.target.id];
-          if (!sec) return;
-          const cur = state.bootstrap?.analytics?.settings?.last_activity;
-          if (cur && cur.type === "module" && cur.module_id === detail.id && cur.section_id === sec.id) return;
-          saveLastActivity(
-            {
-              type: "module",
-              module_id: detail.id,
-              module_title: detail.title,
-              discipline: detail.discipline,
-              section_id: sec.id,
-              section_heading: sec.heading,
-            },
-            { debounceMs: 1200 }
-          );
-        },
-        { rootMargin: "-15% 0px -65% 0px", threshold: 0.05 }
-      );
-      container.querySelectorAll(".editorial-section").forEach((el) => _sectionObserver.observe(el));
-    }
+          },
+          { debounceMs: 1200 }
+        );
+      },
+      { rootMargin: "-15% 0px -65% 0px", threshold: 0.05 }
+    );
+    container.querySelectorAll(".editorial-section").forEach((el) => _sectionObserver.observe(el));
   }
 }
 
@@ -2625,7 +2696,9 @@ async function fetchQuestions() {
 }
 
 function renderQuestoes(container) {
-  const { modules } = state.bootstrap;
+  const { modules, analytics } = state.bootstrap;
+  const qStats = analytics?.questions || { total: 150, answered: 0, correct: 0, error_notebook: 0 };
+  const unansweredCount = Math.max(0, qStats.total - qStats.answered);
   const modsFiltered =
     state.qbank.discipline === "all"
       ? modules
@@ -2634,6 +2707,29 @@ function renderQuestoes(container) {
   const q = items[state.qbank.currentIndex];
 
   container.innerHTML = `
+    <!-- Abas rápidas de progresso e Caderno de Erros -->
+    <section class="q-status-tabs" role="tablist" aria-label="Filtrar questões por status">
+      <button type="button" class="q-tab-btn ${state.qbank.status === "all" ? "active" : ""}" data-q-status="all">
+        <span>Todas</span>
+        <span class="mono">${qStats.total}</span>
+      </button>
+      <button type="button" class="q-tab-btn ${state.qbank.status === "unanswered" ? "active" : ""}" data-q-status="unanswered">
+        <span>Não resolvidas</span>
+        <span class="mono">${unansweredCount}</span>
+      </button>
+      <button type="button" class="q-tab-btn ${state.qbank.status === "wrong" ? "active" : ""} ${qStats.error_notebook > 0 ? "has-errors" : ""}" data-q-status="wrong">
+        <span>Caderno de Erros</span>
+        <span class="mono">${qStats.error_notebook}</span>
+      </button>
+      <button type="button" class="q-tab-btn ${state.qbank.status === "correct" ? "active" : ""}" data-q-status="correct">
+        <span>Acertadas</span>
+        <span class="mono">${qStats.correct}</span>
+      </button>
+      <button type="button" class="q-tab-btn ${state.qbank.status === "bookmarked" ? "active" : ""}" data-q-status="bookmarked">
+        <span>Favoritas</span>
+      </button>
+    </section>
+
     <section class="filters-bar" aria-label="Filtros do banco de questões">
       <select id="qFilterDisc" class="field-select" aria-label="Filtrar disciplina">
         <option value="all" ${state.qbank.discipline === "all" ? "selected" : ""}>Todas disciplinas</option>
@@ -2649,14 +2745,6 @@ function renderQuestoes(container) {
           .join("")}
       </select>
 
-      <select id="qFilterStatus" class="field-select" aria-label="Filtrar status">
-        <option value="all" ${state.qbank.status === "all" ? "selected" : ""}>Todos status</option>
-        <option value="unanswered" ${state.qbank.status === "unanswered" ? "selected" : ""}>Não resolvidas</option>
-        <option value="wrong" ${state.qbank.status === "wrong" ? "selected" : ""}>Caderno de Erros</option>
-        <option value="correct" ${state.qbank.status === "correct" ? "selected" : ""}>Já acertadas</option>
-        <option value="bookmarked" ${state.qbank.status === "bookmarked" ? "selected" : ""}>Favoritadas</option>
-      </select>
-
       <select id="qFilterDiff" class="field-select" aria-label="Filtrar dificuldade">
         <option value="all" ${state.qbank.difficulty === "all" ? "selected" : ""}>Dificuldade</option>
         <option value="Fácil" ${state.qbank.difficulty === "Fácil" ? "selected" : ""}>Fácil</option>
@@ -2665,7 +2753,7 @@ function renderQuestoes(container) {
       </select>
 
       <input type="search" id="qSearchInput" class="field-input" placeholder="Palavra-chave... (/)" value="${escapeHtml(state.qbank.searchQuery)}" aria-label="Buscar nas questões" />
-      <span class="tag tag-neutral tabular">${items.length} questões</span>
+      <span class="tag tag-neutral tabular">${items.length} exibidas</span>
     </section>
 
     ${
@@ -2673,13 +2761,20 @@ function renderQuestoes(container) {
         ? `<section class="panel"><div class="skeleton-line" style="width:40%;margin-bottom:12px;"></div><div class="skeleton-line" style="width:90%;height:70px;"></div></section>`
         : !q
         ? `<section class="panel empty-state">
-             <h3>Nenhuma questão corresponde aos filtros atuais</h3>
-             <p>Ajuste os filtros acima ou limpe a busca para visualizar todas as questões disponíveis.</p>
-             <button type="button" id="btnResetQFilters" class="btn btn-primary">Limpar filtros</button>
+             <h3>${state.qbank.status === "wrong" ? "Seu Caderno de Erros está limpo!" : "Nenhuma questão corresponde aos filtros atuais"}</h3>
+             <p>${state.qbank.status === "wrong" ? "Toda questão que você errar no Banco de Questões, nas aulas ou no Simulado aparece automaticamente aqui para revisão." : "Ajuste os filtros acima ou limpe a busca para visualizar todas as questões disponíveis."}</p>
+             <button type="button" id="btnResetQFilters" class="btn btn-primary">Ver todas as questões</button>
            </section>`
         : renderSingleQuestionCard(q, state.qbank.currentIndex, items.length)
     }
   `;
+
+  container.querySelectorAll("[data-q-status]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.qbank.status = btn.dataset.qStatus;
+      fetchQuestions();
+    });
+  });
 
   document.getElementById("qFilterDisc")?.addEventListener("change", (e) => {
     state.qbank.discipline = e.target.value;
@@ -2688,10 +2783,6 @@ function renderQuestoes(container) {
   });
   document.getElementById("qFilterMod")?.addEventListener("change", (e) => {
     state.qbank.moduleId = e.target.value;
-    fetchQuestions();
-  });
-  document.getElementById("qFilterStatus")?.addEventListener("change", (e) => {
-    state.qbank.status = e.target.value;
     fetchQuestions();
   });
   document.getElementById("qFilterDiff")?.addEventListener("change", (e) => {
@@ -2759,7 +2850,13 @@ function renderSingleQuestionCard(q, idx, total) {
           <span class="tag tag-${q.discipline}">${DISC_LABELS[q.discipline]}</span>
           <span class="tag tag-neutral">${escapeHtml(q.topic)}</span>
           <span class="tag ${q.difficulty === "Difícil" ? "tag-danger" : q.difficulty === "Média" ? "tag-warning" : "tag-success"}">${escapeHtml(q.difficulty)}</span>
-          <span class="tag tag-neutral">${escapeHtml(q.style_tag)}</span>
+          ${
+            q.last_attempt && !fb
+              ? `<span class="tag ${q.last_attempt.is_correct ? "tag-success" : "tag-danger"}">
+                   ${q.last_attempt.is_correct ? `✓ Já acertou (${q.last_attempt.selected_option})` : `No Caderno de Erros (marcou ${q.last_attempt.selected_option})`}
+                 </span>`
+              : ""
+          }
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
           <button type="button" id="btnReadModOfQ" class="btn btn-sm">${ICONS.book}<span>Abrir apostila</span></button>
@@ -2803,7 +2900,12 @@ function renderSingleQuestionCard(q, idx, total) {
       ${
         fb
           ? `<div class="explanation-box ${fb.is_correct ? "ok" : "err"}" role="status">
-               <strong>${fb.is_correct ? "Resposta correta!" : `Incorreta — Gabarito oficial: alternativa ${fb.correct_option}`}</strong>
+               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                 <strong>${fb.is_correct ? "Resposta correta!" : `Incorreta — Gabarito oficial: alternativa ${fb.correct_option}`}</strong>
+                 <span class="tag ${fb.is_correct ? "tag-success" : "tag-danger"}">
+                   ${fb.is_correct ? "Salvo na nuvem ✓" : "Adicionada ao Caderno de Erros ✓"}
+                 </span>
+               </div>
                <div class="prose" style="margin-top:8px;">${renderMarkdown(fb.explanation)}</div>
              </div>`
           : ""
@@ -2854,6 +2956,7 @@ async function submitCurrentQuestionAnswer() {
       topic: q.topic,
     });
     syncChrome();
+    showToast(res.is_correct ? "Acertou! Progresso salvo na nuvem." : "Resposta salva — questão adicionada ao Caderno de Erros.");
     renderView();
   } catch (err) {
     showToast(`Erro ao registrar resposta: ${err.message}`);
@@ -3698,6 +3801,14 @@ function bindGlobalEvents() {
     else openMobileDrawer();
   });
 
+  document.getElementById("btnSidebarCollapse")?.addEventListener("click", toggleSidebarCollapsed);
+
+  window.addEventListener("resize", () => {
+    if (state.view === "apostilas" && state.reader.mode === "article" && state.reader.studyStyle === "mindmap") {
+      drawMindMapConnectors();
+    }
+  });
+
   document.getElementById("sidebarBackdrop").addEventListener("click", closeMobileDrawer);
 
   document.getElementById("btnToggleTheme").addEventListener("click", async () => {
@@ -3757,10 +3868,17 @@ function bindGlobalEvents() {
       closeManualModal();
       closeAccountModal();
       hideHighlightBars();
-      if (state.reader.showGlossary) {
+      if (state.reader.showGlossary || state.reader.showHighlightsDrawer) {
         state.reader.showGlossary = false;
+        state.reader.showHighlightsDrawer = false;
         renderView();
       }
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      toggleSidebarCollapsed();
       return;
     }
 
@@ -3815,5 +3933,10 @@ function bindGlobalEvents() {
 }
 
 restoreTimerDraft();
+try {
+  if (localStorage.getItem("iffar_sidebar_collapsed") === "1") {
+    applySidebarCollapsed(true);
+  }
+} catch (_) {}
 bindGlobalEvents();
 initAuthAndBoot();

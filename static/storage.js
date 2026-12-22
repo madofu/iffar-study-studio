@@ -63,16 +63,24 @@ function writeLocalState(st) {
 
 async function ensureMode() {
   if (_mode) return _mode;
-  try {
-    const res = await fetch("/api/health", { cache: "no-store" });
-    if (res.ok && (res.headers.get("content-type") || "").includes("application/json")) {
-      const data = await res.json();
-      if (data && data.status === "ok") {
-        _mode = "api";
-        return _mode;
+  const isHttp = typeof window !== "undefined" && /^https?:$/i.test(window.location.protocol);
+  for (let attempt = 0; attempt < (isHttp ? 2 : 1); attempt++) {
+    try {
+      const res = await fetch("/api/health", { cache: "no-store" });
+      if (res.ok && (res.headers.get("content-type") || "").includes("application/json")) {
+        const data = await res.json();
+        if (data && data.status === "ok") {
+          _mode = "api";
+          return _mode;
+        }
       }
-    }
-  } catch (_) {}
+    } catch (_) {}
+  }
+  if (isHttp) {
+    // Nunca rebaixa silenciosamente para localStorage quando rodando na Vercel/servidor HTTP
+    _mode = "api";
+    return _mode;
+  }
   _mode = "static";
   const bundleUrl = new URL("./data/bundle.json", import.meta.url);
   const bRes = await fetch(bundleUrl);
@@ -84,6 +92,7 @@ async function ensureMode() {
 async function rawApi(url, options = {}) {
   const res = await fetch(url, {
     credentials: "same-origin",
+    cache: "no-store",
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
   });

@@ -178,61 +178,61 @@
             <path d="m9 9 2 2 4-4" />
           </svg>
         </div>
-        <div>
+        <div class="brand-text">
           <div class="brand-name">IFFar Study Studio</div>
           <div class="brand-sub">Analista de TI · FUNDATEC</div>
         </div>
       </div>
 
       <nav class="nav-list" aria-label="Seções da plataforma">
-        <button type="button" class="nav-btn active" data-view="dashboard" aria-current="page">
+        <button type="button" class="nav-btn active" data-view="dashboard" title="Painel Inicial" aria-current="page">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="3" width="7" height="9" rx="1.5" />
             <rect x="14" y="3" width="7" height="5" rx="1.5" />
             <rect x="14" y="12" width="7" height="9" rx="1.5" />
             <rect x="3" y="16" width="7" height="5" rx="1.5" />
           </svg>
-          <span>Painel Inicial</span>
+          <span class="nav-label">Painel Inicial</span>
         </button>
 
-        <button type="button" class="nav-btn" data-view="apostilas">
+        <button type="button" class="nav-btn" data-view="apostilas" title="Aulas e Apostilas">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
             <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
           </svg>
-          <span>Aulas e Apostilas</span>
+          <span class="nav-label">Aulas e Apostilas</span>
           <span id="navBadgeModules" class="nav-badge">0/18</span>
         </button>
 
-        <button type="button" class="nav-btn" data-view="flashcards">
+        <button type="button" class="nav-btn" data-view="flashcards" title="Cartões Rápidos">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="2" y="6" width="16" height="13" rx="2" />
             <path d="M6 6V4a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-2" />
           </svg>
-          <span>Cartões Rápidos</span>
+          <span class="nav-label">Cartões Rápidos</span>
           <span class="nav-badge">231</span>
         </button>
 
-        <button type="button" class="nav-btn" data-view="questoes">
+        <button type="button" class="nav-btn" data-view="questoes" title="Questões FUNDATEC">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M9 11l3 3L22 4" />
             <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
           </svg>
-          <span>Questões</span>
+          <span class="nav-label">Questões</span>
           <span id="navBadgeQuestions" class="nav-badge">150</span>
         </button>
 
-        <button type="button" class="nav-btn" data-view="simulado">
+        <button type="button" class="nav-btn" data-view="simulado" title="Simulado Oficial">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="13" r="8" />
             <path d="M12 9v4l2.5 2.5" />
             <path d="M5 3 2 6" />
             <path d="m22 6-3-3" />
           </svg>
-          <span>Simulado Oficial</span>
+          <span class="nav-label">Simulado Oficial</span>
         </button>
 
-        <button type="button" class="nav-btn" data-view="plano">
+        <button type="button" class="nav-btn" data-view="plano" title="Plano e Histórico">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="4" width="18" height="18" rx="2" />
             <path d="M16 2v4" />
@@ -240,7 +240,7 @@
             <path d="M3 10h18" />
             <path d="m9 16 2 2 4-4" />
           </svg>
-          <span>Plano e Histórico</span>
+          <span class="nav-label">Plano e Histórico</span>
         </button>
       </nav>
 
@@ -251,18 +251,18 @@
           <div class="countdown-sub">Santa Maria/RS · Edital 406/2026</div>
         </div>
 
-        <button type="button" id="btnOpenGoalModal" class="btn btn-sm" style="width:100%;">
+        <button type="button" id="btnOpenGoalModal" class="btn btn-sm sidebar-goal-btn" title="Ajustar meta diária" style="width:100%;">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3" />
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
           </svg>
-          <span>Ajustar meta diária</span>
+          <span class="nav-label">Ajustar meta diária</span>
         </button>
 
         <div class="sidebar-user-strip">
           <div class="sidebar-user-info">
             <span id="sidebarUserAvatar" class="user-avatar">MA</span>
-            <div style="min-width:0;">
+            <div class="sidebar-user-text" style="min-width:0;">
               <div id="sidebarUserName" class="sidebar-user-name">Matheus</div>
               <div id="sidebarUserRole" class="sidebar-user-role">Administrador</div>
             </div>
@@ -290,6 +290,12 @@
           <button type="button" id="btnMenuToggle" class="menu-toggle" aria-label="Abrir menu lateral" aria-expanded="false">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
               <path d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
+          </button>
+          <button type="button" id="btnSidebarCollapse" class="sidebar-collapse-btn" title="Recolher ou expandir menu lateral (Ctrl+B)" aria-label="Recolher menu lateral" aria-pressed="false">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <line x1="9" y1="3" x2="9" y2="21" />
             </svg>
           </button>
           <h1 id="topbarTitle" class="view-title">Painel Inicial</h1>

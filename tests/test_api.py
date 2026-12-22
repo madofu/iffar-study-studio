@@ -246,6 +246,29 @@ class TestIFFarStudyOS(unittest.TestCase):
         self.assertGreaterEqual(fc_mod["total"], 10)
         self.assertTrue(all(item["module_id"] == "ti-01" for item in fc_mod["items"]))
 
+    def test_wrong_answer_persists_in_error_notebook_and_recovers(self):
+        q = ALL_QUESTIONS[5]
+        wrong_opt = next(opt for opt in ("A", "B", "C", "D") if opt != q["answer"])
+
+        # Errar questão -> entra no Caderno de Erros + Header Cache-Control: no-store
+        r_wrong = self.client.post(f"/api/questions/{q['id']}/answer", json={"selected_option": wrong_opt})
+        self.assertEqual(r_wrong.status_code, 200)
+        self.assertIn("no-store", r_wrong.headers.get("cache-control", ""))
+        self.assertFalse(r_wrong.json()["is_correct"])
+        self.assertGreaterEqual(r_wrong.json()["analytics"]["questions"]["error_notebook"], 1)
+
+        # GET /api/questions?status=wrong deve trazer exatamente a questão errada
+        err_list = self.client.get("/api/questions?status=wrong").json()["items"]
+        err_ids = [item["id"] for item in err_list]
+        self.assertIn(q["id"], err_ids)
+
+        # Acertar depois -> sai do Caderno de Erros
+        r_ok = self.client.post(f"/api/questions/{q['id']}/answer", json={"selected_option": q["answer"]})
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertTrue(r_ok.json()["is_correct"])
+        err_list_after = self.client.get("/api/questions?status=wrong").json()["items"]
+        self.assertNotIn(q["id"], [item["id"] for item in err_list_after])
+
 
 if __name__ == "__main__":
     unittest.main()

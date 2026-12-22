@@ -32,7 +32,7 @@ logger = logging.getLogger("iffar_study.db")
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "study_progress.db"
 
-if load_dotenv is not None:
+if load_dotenv is not None and not os.environ.get("IFFAR_STUDY_SQLITE_PATH"):
     load_dotenv(BASE_DIR / ".env", override=False)
 
 _INITIALIZED_TARGETS: set[str] = set()
@@ -71,7 +71,7 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 def _get_pg_url(db_path: Optional[Path] = None) -> str:
     """Retorna URL PostgreSQL válida quando não há db_path SQLite explícito."""
-    if db_path is not None:
+    if db_path is not None or os.environ.get("IFFAR_STUDY_SQLITE_PATH", "").strip():
         return ""
     for key in PG_ENV_KEYS:
         raw = os.environ.get(key, "").strip()
@@ -82,6 +82,15 @@ def _get_pg_url(db_path: Optional[Path] = None) -> str:
     return ""
 
 
+def _resolve_sqlite_path(db_path: Optional[Path] = None) -> Path:
+    if db_path is not None:
+        return db_path
+    override = os.environ.get("IFFAR_STUDY_SQLITE_PATH", "").strip()
+    if override:
+        return Path(override)
+    return DB_PATH
+
+
 def is_postgres_active(db_path: Optional[Path] = None) -> bool:
     return bool(_get_pg_url(db_path))
 
@@ -90,7 +99,7 @@ def _target_key(db_path: Optional[Path] = None) -> str:
     pg_url = _get_pg_url(db_path)
     if pg_url:
         return f"pg:{pg_url.split('@')[-1]}"
-    return f"sqlite:{(db_path or DB_PATH).resolve()}"
+    return f"sqlite:{_resolve_sqlite_path(db_path).resolve()}"
 
 
 def _adapt_sql(sql: str, is_pg: bool) -> str:
@@ -114,7 +123,7 @@ def _open_raw_conn(db_path: Optional[Path] = None) -> Iterator[Tuple[Any, bool]]
             conn.close()
         return
 
-    conn = sqlite3.connect(str(db_path or DB_PATH))
+    conn = sqlite3.connect(str(_resolve_sqlite_path(db_path)))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     try:
