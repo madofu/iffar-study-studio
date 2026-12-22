@@ -114,8 +114,14 @@ button {
 }
 
 .app-shell.sidebar-collapsed .brand {
+  flex-direction: column;
+  gap: 10px;
   padding: var(--sp-1) 0;
   justify-content: center;
+}
+
+.app-shell.sidebar-collapsed .sidebar-collapse-btn {
+  margin-left: 0;
 }
 
 .app-shell.sidebar-collapsed .brand-text,
@@ -172,8 +178,9 @@ button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: 28px;
+  height: 28px;
+  margin-left: auto;
   border-radius: var(--radius-sm);
   border: none;
   background: transparent;
@@ -210,13 +217,18 @@ button {
 .brand {
   display: flex;
   align-items: center;
-  gap: var(--sp-3);
-  padding: var(--sp-1) var(--sp-2);
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.brand-text {
+  flex: 1;
+  min-width: 0;
 }
 
 .brand-mark {
-  width: 40px;
-  height: 40px;
+  width: 34px;
+  height: 34px;
   border-radius: var(--radius-md);
   background: var(--hero-bg);
   color: #ffffff;
@@ -227,15 +239,18 @@ button {
 }
 
 .brand-name {
-  font-size: 1.04rem;
+  font-size: 0.9rem;
   font-weight: 800;
+  letter-spacing: -0.02em;
   line-height: 1.2;
+  white-space: nowrap;
 }
 
 .brand-sub {
-  font-size: 0.8125rem;
+  font-size: 0.72rem;
   font-weight: 600;
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .nav-list {
